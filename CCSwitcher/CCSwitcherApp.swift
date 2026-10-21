@@ -1,8 +1,9 @@
 import SwiftUI
+import UserNotifications
 
 private let log = FileLog("App")
 
-class AppDelegate: NSObject, NSApplicationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     override init() {
         // Apply saved language preference before any UI loads
         let lang = UserDefaults.standard.string(forKey: "appLanguage") ?? "auto"
@@ -16,6 +17,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // App starts as agent/accessory due to LSUIElement
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    /// Clicking the menu bar item makes the app active, and macOS hides
+    /// banners from the active app unless asked to show them.
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner]
     }
 
     /// Longest quit waits for the cache save before exiting without it.

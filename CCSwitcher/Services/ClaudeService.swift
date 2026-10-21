@@ -272,6 +272,26 @@ final class ClaudeService: @unchecked Sendable {
         }
     }
 
+    /// Email of the account an access token belongs to. Same endpoint and
+    /// field Claude Code uses to fill `oauthAccount`, so unlike the identity
+    /// block it cannot disagree with the token.
+    func getProfileEmail(accessToken: String) async throws -> String? {
+        guard let url = URL(string: "https://api.anthropic.com/api/oauth/profile") else { throw UsageError.network("invalid url") }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            log.error("[getProfileEmail] HTTP \(status)")
+            if status == 401 { throw UsageError.expired }
+            throw UsageError.network("HTTP \(status)")
+        }
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return (json?["account"] as? [String: Any])?["email"] as? String
+    }
+
     // MARK: - OAuth refresh (direct token endpoint, no keychain swap)
 
     /// Claude Code's public OAuth client id (PKCE public client - not a secret).

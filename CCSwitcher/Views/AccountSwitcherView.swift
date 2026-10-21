@@ -7,6 +7,7 @@ struct AccountSwitcherView: View {
     @State private var showingAddConfirm = false
     @State private var editingAccountId: UUID?
     @State private var editingLabel = ""
+    @State private var confirmingRemoveId: UUID?
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -17,6 +18,13 @@ struct AccountSwitcherView: View {
                     if appState.accounts.isEmpty {
                         emptyState
                     } else {
+                        let running = appState.runningClaudeSessionCount()
+                        if running > 0 {
+                            Label("\(running) Claude Code sessions running. They may keep the previous account until restarted.", systemImage: "info.circle")
+                                .font(.caption2)
+                                .foregroundStyle(.textSecondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         ForEach(appState.accounts) { account in
                             accountRow(account)
                         }
@@ -128,34 +136,50 @@ struct AccountSwitcherView: View {
             Spacer()
 
             // Actions
-            if !account.isActive {
-                Button("Switch") {
-                    Task { await appState.switchTo(account) }
+            if confirmingRemoveId == account.id {
+                Button("Cancel") {
+                    confirmingRemoveId = nil
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("Remove") {
+                    confirmingRemoveId = nil
+                    appState.removeAccount(account)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .tint(.brand)
-            }
+                .tint(.red)
+            } else {
+                if !account.isActive {
+                    Button("Switch") {
+                        Task { await appState.switchTo(account) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(.brand)
+                }
 
-            Button {
-                Task { await appState.reauthenticateAccount(account) }
-            } label: {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-            .buttonStyle(.plain)
-            .help("Re-authenticate (fix stale token)")
+                Button {
+                    Task { await appState.reauthenticateAccount(account) }
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                .buttonStyle(.plain)
+                .help("Re-authenticate (fix stale token)")
 
-            Button {
-                appState.removeAccount(account)
-            } label: {
-                Image(systemName: "trash")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                Button {
+                    confirmingRemoveId = account.id
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                .buttonStyle(.plain)
+                .help("Remove account")
             }
-            .buttonStyle(.plain)
-            .help("Remove account")
         }
         .padding(12)
         .background(

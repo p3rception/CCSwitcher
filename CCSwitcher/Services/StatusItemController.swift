@@ -61,6 +61,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             ])
             button.target = self
             button.action = #selector(togglePopover(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
         let popover = NSPopover()
@@ -101,6 +102,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
     @objc private func togglePopover(_ sender: NSStatusBarButton) {
         guard let popover else { return }
+        if let event = NSApp.currentEvent,
+           event.type == .rightMouseUp || event.modifierFlags.contains(.option) {
+            popover.performClose(sender)
+            Task { await appState?.switchToNextAccount() }
+            return
+        }
         if popover.isShown {
             popover.performClose(sender)
         } else {

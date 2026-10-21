@@ -186,3 +186,11 @@
 "Updated %@ ago" = "Updated %@ ago";
 "Could not save the refreshed sign-in; will retry automatically." = "Could not save the refreshed sign-in; will retry automatically.";
 "Credential storage is temporarily unavailable. Try again shortly." = "Credential storage is temporarily unavailable. Try again shortly.";
+
+/* Switch notifications and post-switch check */
+"5h %lld%%, 7d %lld%%" = "5h %1$lld%%, 7d %2$lld%%";
+"%lld running Claude Code sessions may keep the previous account until restarted." = "%lld running Claude Code sessions may keep the previous account until restarted.";
+"Switched to %@" = "Switched to %@";
+"Account switch reverted" = "Account switch reverted";
+"Claude Code is back on %@, not %@. A running Claude Code session or another app wrote the old login back. Switch again." = "Claude Code is back on %1$@, not %2$@. A running Claude Code session or another app wrote the old login back. Switch again.";
+"%lld Claude Code sessions running. They may keep the previous account until restarted." = "%lld Claude Code sessions running. They may keep the previous account until restarted.";

@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import UserNotifications
 import WidgetKit
 
 private let log = FileLog("AppState")
@@ -53,6 +54,7 @@ final class AppState: ObservableObject {
 
     private let accountsKey = "com.ccswitcher.accounts"
     private var refreshTimer: Timer?
+    private var postSwitchCheck: Task<Void, Never>?
 
     // MARK: - Usage polling state
 
@@ -557,12 +559,99 @@ final class AppState: ObservableObject {
             if let shadowedBy = outcome.shadowedBy {
                 errorMessage = String(localized: "Switched to \(account.email), but the Claude CLI is authenticating via \(shadowedBy) instead of the stored login, so it will not use this account.", bundle: L10n.bundle)
             }
+            notifySwitch(to: account)
+            schedulePostSwitchCheck(for: account)
             log.info("[switchTo] ===== Switch completed =====")
         } catch {
             errorMessage = error.localizedDescription
             isLoading = false
             log.error("[switchTo] Switch failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Switch to the account after the active one, wrapping around.
+    func switchToNextAccount() async {
+        guard accounts.count > 1,
+              let current = accounts.firstIndex(where: { $0.isActive }) else { return }
+        await switchTo(accounts[(current + 1) % accounts.count])
+    }
+
+    /// Claude Code sessions whose process is still alive. Session files are
+    /// named by pid and can outlive a crashed process, hence the liveness check.
+    func runningClaudeSessionCount() -> Int {
+        statsParser.getActiveSessions().filter { kill(pid_t($0.pid), 0) == 0 }.count
+    }
+
+    private func notifySwitch(to account: Account) {
+        var lines: [String] = []
+        if let session = accountUsage[account.id]?.fiveHour?.utilization,
+           let weekly = accountUsage[account.id]?.sevenDay?.utilization {
+            lines.append(String(localized: "5h \(Int(session))%, 7d \(Int(weekly))%", bundle: L10n.bundle))
+        }
+        let running = runningClaudeSessionCount()
+        if running > 0 {
+            lines.append(String(localized: "\(running) running Claude Code sessions may keep the previous account until restarted.", bundle: L10n.bundle))
+        }
+        let email = account.displayEmail(obfuscated: !UserDefaults.standard.bool(forKey: "showFullEmail"))
+        postNotification(title: String(localized: "Switched to \(email)", bundle: L10n.bundle), body: lines.joined(separator: "\n"))
+    }
+
+    private func postNotification(title: String, body: String) {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        }
+    }
+
+    /// A running Claude Code session or another app (OpenUsage) can write the
+    /// previous account's login back right after a switch, often as a freshly
+    /// renewed token the anchor has never seen. Only the server can say whose
+    /// it is, so ask it once things have settled.
+    private func schedulePostSwitchCheck(for account: Account) {
+        postSwitchCheck?.cancel()
+        postSwitchCheck = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(60))
+            guard !Task.isCancelled else { return }
+            await self?.verifyLiveCredential(expected: account)
+        }
+    }
+
+    private func verifyLiveCredential(expected: Account) async {
+        guard activeAccount?.id == expected.id, !isSwitching, !isLoggingIn,
+              let tokenJSON = keychain.readClaudeToken(),
+              let accessToken = ClaudeService.extractAccessToken(from: tokenJSON) else { return }
+        let liveEmail: String?
+        do {
+            liveEmail = try await claudeService.getProfileEmail(accessToken: accessToken)
+        } catch {
+            log.warning("[postSwitchCheck] Profile lookup failed: \(error.localizedDescription)")
+            return
+        }
+        // Re-check: the user may have switched while the request was in flight.
+        guard let liveEmail, activeAccount?.id == expected.id else { return }
+        if liveEmail.caseInsensitiveCompare(expected.email) == .orderedSame {
+            log.info("[postSwitchCheck] Live credential confirmed as \(liveEmail)")
+            return
+        }
+
+        log.error("[postSwitchCheck] Live credential is \(liveEmail)'s, expected \(expected.email)")
+        // Point the anchor and the active badge at the real owner, so the next
+        // switch backs this token up under the right account instead of
+        // storing it as the expected one's.
+        if let owner = accounts.first(where: { $0.email.caseInsensitiveCompare(liveEmail) == .orderedSame }) {
+            anchorLiveCredential(to: owner.id)
+            for i in accounts.indices {
+                accounts[i].isActive = (accounts[i].id == owner.id)
+            }
+            activeAccount = accounts.first(where: { $0.id == owner.id })
+            saveAccounts()
+        }
+        let message = String(localized: "Claude Code is back on \(liveEmail), not \(expected.email). A running Claude Code session or another app wrote the old login back. Switch again.", bundle: L10n.bundle)
+        errorMessage = message
+        postNotification(title: String(localized: "Account switch reverted", bundle: L10n.bundle), body: message)
     }
 
     // MARK: - Auto-switch
