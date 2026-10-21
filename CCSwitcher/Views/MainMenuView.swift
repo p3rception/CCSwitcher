@@ -68,7 +68,7 @@ struct MainMenuView: View {
     @EnvironmentObject private var appState: AppState
     @AppStorage("refreshInterval") private var refreshInterval: Double = 300
     @AppStorage("showFullEmail") private var showFullEmail = false
-    @State private var selectedTab: Tab = .usage
+    @State private var selectedTab: Tab = .accounts
 
     // Measured heights driving the popover frame.
     // Defaults are reasonable fallbacks for the first render pass, before
@@ -150,6 +150,11 @@ struct MainMenuView: View {
         .background(.ultraThinMaterial)
         .onAppear {
             popoverLog.info("[appear] tab=\(self.selectedTab.rawValue) chrome=\(self.chromeHeight) usage=\(self.usageContentHeight) popover=\(self.popoverHeight)")
+        }
+        // The popover's view outlives each open, so the tab is reset here
+        // rather than by the @State default.
+        .onReceive(NotificationCenter.default.publisher(for: .ccswitcherPopoverWillShow)) { _ in
+            selectedTab = .accounts
         }
         .onPreferenceChange(UsageContentHeightKey.self) { value in
             if value > 0 { usageContentHeight = value }

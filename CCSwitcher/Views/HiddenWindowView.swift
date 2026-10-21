@@ -2,6 +2,7 @@ import SwiftUI
 
 extension Notification.Name {
     static let ccswitcherOpenSettings = Notification.Name("ccswitcherOpenSettings")
+    static let ccswitcherPopoverWillShow = Notification.Name("ccswitcherPopoverWillShow")
 }
 
 struct HiddenWindowView: View {
