@@ -228,6 +228,25 @@ final class ClaudeService: @unchecked Sendable {
         /// 403 permission_error - e.g. "OAuth authentication is currently not
         /// allowed for this organization" (no active Pro/Max subscription).
         case forbidden(String)
+        /// Any other refusal: a 4xx the cases above don't explain, or a web
+        /// firewall page. This is what Anthropic blocking third-party use of
+        /// these endpoints would look like.
+        case blocked(status: Int, reason: String)
+    }
+
+    /// The reason in a refused usage/profile response: the API error's
+    /// `message`, or a note that a firewall answered with HTML. Only for those
+    /// endpoints; their error bodies carry no credentials.
+    static func rejectionReason(_ data: Data) -> String {
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let message = (json["error"] as? [String: Any])?["message"] as? String {
+            return String(message.prefix(200))
+        }
+        return isHTML(data) ? "a web firewall answered instead of the API" : "no reason given"
+    }
+
+    static func isHTML(_ data: Data) -> Bool {
+        String(decoding: data.prefix(512), as: UTF8.self).range(of: "<html", options: .caseInsensitive) != nil
     }
 
     /// Fetch usage for a specific access token
@@ -254,12 +273,18 @@ final class ClaudeService: @unchecked Sendable {
                 log.warning("[getUsageLimits] 429, Retry-After: \(retryAfter.map { String(format: "%.0f", $0) } ?? "none")s")
                 throw UsageError.rateLimited(retryAfter: retryAfter)
             }
-            if httpResponse?.statusCode == 403 {
-                // Typically: no active Pro/Max subscription on the account.
+            let status = httpResponse?.statusCode ?? 0
+            if status == 403, responseString.contains("not allowed for this organization") {
+                // No active Pro/Max subscription on the account.
                 log.warning("[getUsageLimits] 403 permission error: \(responseString.prefix(200))")
                 throw UsageError.forbidden(responseString)
             }
-            throw UsageError.network("HTTP \(httpResponse?.statusCode ?? 0)")
+            if ((400..<500).contains(status) && status != 408) || Self.isHTML(responseData) {
+                let reason = Self.rejectionReason(responseData)
+                log.error("[getUsageLimits] BLOCKED: HTTP \(status): \(reason)")
+                throw UsageError.blocked(status: status, reason: reason)
+            }
+            throw UsageError.network("HTTP \(status)")
         }
         
         do {
@@ -286,6 +311,10 @@ final class ClaudeService: @unchecked Sendable {
         guard status == 200 else {
             log.error("[getProfileEmail] HTTP \(status)")
             if status == 401 { throw UsageError.expired }
+            if status == 429 { throw UsageError.rateLimited(retryAfter: nil) }
+            if ((400..<500).contains(status) && status != 408) || Self.isHTML(data) {
+                throw UsageError.blocked(status: status, reason: Self.rejectionReason(data))
+            }
             throw UsageError.network("HTTP \(status)")
         }
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -310,6 +339,9 @@ final class ClaudeService: @unchecked Sendable {
         case rejected
         /// Network trouble or a server-side error; the token's validity is unknown.
         case transient
+        /// A 403 or a firewall page: the endpoint refuses this client, not
+        /// this grant. Retrying will not help and re-authenticating may not.
+        case blocked(status: Int)
     }
 
     /// Silently refresh a credential JSON using its refresh token, via a direct
@@ -362,6 +394,7 @@ final class ClaudeService: @unchecked Sendable {
                 // mismatch — says nothing about the token, and demanding
                 // re-authentication for it would be a pointless login.
                 if status == 200 { return .transient }
+                if status == 403 || Self.isHTML(data) { return .blocked(status: status) }
                 return oauthError == "invalid_grant" ? .rejected : .transient
             }
 

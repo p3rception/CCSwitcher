@@ -195,3 +195,6 @@
 "Claude Code is back on %@, not %@. A running Claude Code session or another app wrote the old login back. Switch again." = "Claude Code is back on %1$@, not %2$@. A running Claude Code session or another app wrote the old login back. Switch again.";
 "%lld Claude Code sessions running. They may keep the previous account until restarted." = "%lld Claude Code sessions running. They may keep the previous account until restarted.";
 "The stored login for %@ is mixed up with another account. Use re-authenticate on %@." = "The stored login for %1$@ is mixed up with another account. Use re-authenticate on %2$@.";
+"Anthropic refused CCSwitcher's request (HTTP %lld): %@" = "Anthropic refused CCSwitcher's request (HTTP %1$lld): %2$@";
+"Anthropic is refusing CCSwitcher's requests" = "Anthropic is refusing CCSwitcher's requests";
+"token refresh refused" = "token refresh refused";

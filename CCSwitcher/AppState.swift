@@ -55,6 +55,7 @@ final class AppState: ObservableObject {
     private let accountsKey = "com.ccswitcher.accounts"
     private var refreshTimer: Timer?
     private var postSwitchCheck: Task<Void, Never>?
+    private var lastBlockedNotice: String?
 
     // MARK: - Usage polling state
 
@@ -650,6 +651,9 @@ final class AppState: ObservableObject {
         let liveEmail: String?
         do {
             liveEmail = try await claudeService.getProfileEmail(accessToken: accessToken)
+        } catch ClaudeService.UsageError.blocked(let status, let reason) {
+            reportBlocked(expected, status: status, reason: reason)
+            return
         } catch {
             log.warning("[postSwitchCheck] Profile lookup failed: \(error.localizedDescription)")
             return
@@ -825,7 +829,13 @@ final class AppState: ObservableObject {
                 // Nothing spent, nothing lost; keep the stale sample and retry
                 // on a later cycle.
                 return nil
+            case .blocked(let status):
+                reportBlocked(account, status: status, reason: String(localized: "token refresh refused", bundle: L10n.bundle))
+                return nil
             }
+        } catch ClaudeService.UsageError.blocked(let status, let reason) {
+            reportBlocked(account, status: status, reason: reason)
+            return nil
         } catch ClaudeService.UsageError.rateLimited(let retryAfter) {
             park(account, retryAfter: retryAfter)
             return nil
@@ -992,6 +1002,18 @@ final class AppState: ObservableObject {
         /// in volatile state while some paths read the (dead) stored one is the
         /// split-brain that broke the previous attempt at this feature.
         case rotationLost
+        /// The token endpoint refused this client (403 or a firewall page).
+        case blocked(status: Int)
+    }
+
+    /// Shows a refusal on the account's card, and notifies once per distinct
+    /// refusal so a block that persists across polls doesn't notify every cycle.
+    private func reportBlocked(_ account: Account, status: Int, reason: String) {
+        let message = String(localized: "Anthropic refused CCSwitcher's request (HTTP \(status)): \(reason)", bundle: L10n.bundle)
+        accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: false, message: message)
+        guard message != lastBlockedNotice else { return }
+        lastBlockedNotice = message
+        postNotification(title: String(localized: "Anthropic is refusing CCSwitcher's requests", bundle: L10n.bundle), body: message)
     }
 
     /// Refresh a non-active account's stored credential in place via the OAuth
@@ -1044,6 +1066,10 @@ final class AppState: ObservableObject {
         case .transient:
             log.warning("[refreshBackup] Refresh attempt for \(account.id) failed transiently (network/server); will retry")
             return .storeUnavailable
+
+        case .blocked(let status):
+            log.error("[refreshBackup] BLOCKED: token endpoint refused the refresh for \(account.id) (HTTP \(status))")
+            return .blocked(status: status)
         }
     }
 
@@ -1104,7 +1130,10 @@ final class AppState: ObservableObject {
                 accountUsage[account.id] = usage
                 accountUsageSampledAt[account.id] = Date()
                 accountUsageErrors[account.id] = nil
+                lastBlockedNotice = nil
                 log.info("[fetchUsage] \(account.email): session=\(usage.fiveHour?.utilization ?? -1)%, weekly=\(usage.sevenDay?.utilization ?? -1)%")
+            } catch ClaudeService.UsageError.blocked(let status, let reason) {
+                reportBlocked(account, status: status, reason: reason)
             } catch ClaudeService.UsageError.forbidden {
                 // No active Pro/Max subscription on this account (e.g. the plan
                 // lapsed) - usage is meaningless until it recovers. Observed as:
@@ -1180,6 +1209,8 @@ final class AppState: ObservableObject {
                         // Nothing was spent and nothing is lost; this heals by
                         // itself on a later cycle. Keep the stale sample.
                         accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: false, message: String(localized: "Could not save the refreshed sign-in; will retry automatically.", bundle: L10n.bundle))
+                    case .blocked(let status):
+                        reportBlocked(account, status: status, reason: String(localized: "token refresh refused", bundle: L10n.bundle))
                     }
                 }
             } catch {
