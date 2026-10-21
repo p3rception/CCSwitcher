@@ -45,9 +45,8 @@ targets:
           - CFBundleURLName: me.xueshi.ccswitcher
             CFBundleURLSchemes:
               - ccswitcher
-        # Sparkle: feed URL points at the always-latest release's appcast asset.
-        # CI uploads `appcast.xml` to each release alongside the DMG.
-        SUFeedURL: https://github.com/XueshiQiao/CCSwitcher/releases/latest/download/appcast.xml
+        # No SUFeedURL: upstream's feed would replace this fork's build with
+        # an upstream release. Update by pulling and rebuilding.
         # Public EdDSA key. The matching private key is the `SPARKLE_EDDSA_KEY`
         # GitHub secret used by CI to sign each DMG.
         SUPublicEDKey: N9jOZ2Xyo63FdNvkDCRiMwXFnFglOqTdmx6nw7ZwTS4=

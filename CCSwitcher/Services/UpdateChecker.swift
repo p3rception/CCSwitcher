@@ -18,11 +18,10 @@ final class UpdateChecker: ObservableObject {
     private let controller: SPUStandardUpdaterController
 
     init() {
-        // `startingUpdater: true` enables Sparkle's automatic background
-        // checks at the interval configured by Sparkle (default: 1 day).
-        // No delegates needed: standard UI behavior is what we want.
+        // Not started: this fork has no feed URL, and a started updater
+        // without one shows an error alert at every launch.
         self.controller = SPUStandardUpdaterController(
-            startingUpdater: true,
+            startingUpdater: false,
             updaterDelegate: nil,
             userDriverDelegate: nil
         )
