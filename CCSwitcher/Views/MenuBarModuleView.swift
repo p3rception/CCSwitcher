@@ -104,9 +104,8 @@ struct MenuBarModuleView: View {
     // MARK: - Data accessors
 
     private var accountText: String {
-        guard let account = appState.activeAccount else { return "—" }
-        let name = account.effectiveDisplayName(obfuscated: !showFullEmail)
-        return name.isEmpty ? "—" : name
+        guard let first = appState.activeAccount?.email.first else { return "-" }
+        return String(first).lowercased()
     }
 
     private var sessionUtilization: Double? {
