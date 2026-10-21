@@ -446,11 +446,11 @@ final class ClaudeService: @unchecked Sendable {
         if !liveCredentialIsSource {
             log.warning("[switchAccount] Step 1: Live credential is not confirmed to be \(currentAccount.email)'s; skipping backup rather than storing it under the wrong account")
         } else if let currentToken = previousToken,
-                  let currentOAuth = previousOAuthAccount {
-            let saved = keychain.saveAccountBackup(token: currentToken, oauthAccount: currentOAuth, forAccountId: currentAccount.id.uuidString)
+                  let identity = keychain.identity(forEmail: currentAccount.email, accountId: currentAccount.id.uuidString) {
+            let saved = keychain.saveAccountBackup(token: currentToken, oauthAccount: identity, forAccountId: currentAccount.id.uuidString)
             log.info("[switchAccount] Step 1: Backup saved: \(saved)")
         } else {
-            log.warning("[switchAccount] Step 1: Could not read current token or oauthAccount")
+            log.warning("[switchAccount] Step 1: No token, or no identity block naming \(currentAccount.email); skipping backup")
         }
 
         /// Restores the credentials the CLI held before Step 3 ran.

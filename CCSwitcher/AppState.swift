@@ -85,6 +85,10 @@ final class AppState: ObservableObject {
     /// auto-switch verification, or vice versa — could interleave keychain and
     /// ~/.claude.json writes with the first.
     private var isSwitching = false
+    /// True while a switch has written the token but maybe not yet the
+    /// identity block. A refresh reading that half-written state would mark
+    /// the credential as desynced, and the desync flag is sticky.
+    private var isWritingCredentials = false
 
     // MARK: - Auto-switch
 
@@ -143,6 +147,10 @@ final class AppState: ObservableObject {
         }
         guard !isRefreshing else {
             log.info("[refresh] Skipping: refresh already in progress")
+            return false
+        }
+        guard !isWritingCredentials else {
+            log.info("[refresh] Skipping: a switch is writing credentials")
             return false
         }
         isRefreshing = true
@@ -239,7 +247,12 @@ final class AppState: ObservableObject {
             log.warning("[capture] Live credential is not confirmed to be \(account.email)'s; skipping backup rather than storing it under the wrong account")
             return false
         }
-        let captured = claudeService.captureCurrentCredentials(forAccountId: account.id.uuidString)
+        guard let token = keychain.readClaudeToken(),
+              let identity = keychain.identity(forEmail: account.email, accountId: account.id.uuidString) else {
+            log.warning("[capture] No token, or no identity block naming \(account.email); skipping backup")
+            return false
+        }
+        let captured = keychain.saveAccountBackup(token: token, oauthAccount: identity, forAccountId: account.id.uuidString)
         if captured { anchorLiveCredential(to: account.id) }
         return captured
     }
@@ -515,6 +528,14 @@ final class AppState: ObservableObject {
                 errorMessage = String(localized: "The stored credentials for \(account.email) are empty. Use re-authenticate to sign in again.", bundle: L10n.bundle)
                 return
             }
+            // Writing another account's identity would fail verification and
+            // roll back anyway; say what is wrong before touching anything.
+            let backupEmail = backup.oauthAccount["emailAddress"]?.value as? String
+            guard backupEmail?.caseInsensitiveCompare(account.email) == .orderedSame else {
+                log.error("[switchTo] ABORT: backup for \(account.email) carries the identity of \(backupEmail ?? "nobody")")
+                errorMessage = String(localized: "The stored login for \(account.email) is mixed up with another account. Use re-authenticate on \(account.email).", bundle: L10n.bundle)
+                return
+            }
             targetBackup = backup
         case .missing:
             log.error("[switchTo] ABORT: no backup for target account")
@@ -539,7 +560,10 @@ final class AppState: ObservableObject {
 
         isLoading = true
         do {
+            isWritingCredentials = true
+            defer { isWritingCredentials = false }
             let outcome = try await claudeService.switchAccount(from: currentActive, to: account, targetBackup: targetBackup, liveCredentialIsSource: liveCredentialIsSource)
+            isWritingCredentials = false
 
             // CCSwitcher just wrote this credential for this account — the one
             // moment the pairing is known first-hand rather than inferred.

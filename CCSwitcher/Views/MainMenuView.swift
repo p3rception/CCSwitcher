@@ -69,6 +69,7 @@ struct MainMenuView: View {
     @AppStorage("refreshInterval") private var refreshInterval: Double = 300
     @AppStorage("showFullEmail") private var showFullEmail = false
     @State private var selectedTab: Tab = .accounts
+    @State private var isHoveringError = false
 
     // Measured heights driving the popover frame.
     // Defaults are reasonable fallbacks for the first render pass, before
@@ -343,10 +344,20 @@ struct MainMenuView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                     .font(.caption)
+                // .help() tooltips don't show in this panel; same hover popover
+                // as the Usage tab's StatWithTooltip.
                 Text(error)
                     .font(.caption2)
                     .foregroundStyle(.textSecondary)
                     .lineLimit(1)
+                    .onHover { isHoveringError = $0 }
+                    .popover(isPresented: $isHoveringError, arrowEdge: .top) {
+                        Text(error)
+                            .font(.caption)
+                            .padding(8)
+                            .frame(width: 280)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
             }
 
             Spacer()

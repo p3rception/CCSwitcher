@@ -247,6 +247,16 @@ final class KeychainService: Sendable {
     /// Convenience for call sites where "missing" and "unavailable" demand the
     /// same behavior (skip / treat as not switchable). Paths that tell the user
     /// what to DO about it must use `lookupAccountBackup` instead.
+    /// The identity block to store beside an account's token: the live one if
+    /// it names that account, else the one already in its backup. Running
+    /// Claude Code sessions rewrite `~/.claude.json` with their own account,
+    /// so the live block cannot be stored unchecked.
+    func identity(forEmail email: String, accountId: String) -> [String: AnyCodable]? {
+        [readOAuthAccount(), getAccountBackup(forAccountId: accountId)?.oauthAccount]
+            .compactMap { $0 }
+            .first { ($0["emailAddress"]?.value as? String)?.caseInsensitiveCompare(email) == .orderedSame }
+    }
+
     func getAccountBackup(forAccountId accountId: String) -> AccountBackup? {
         if case .found(let backup) = lookupAccountBackup(forAccountId: accountId) {
             return backup
