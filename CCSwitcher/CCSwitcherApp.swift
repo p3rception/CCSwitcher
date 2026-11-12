@@ -17,7 +17,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // App starts as agent/accessory due to LSUIElement
-        Analytics.trackLaunch()
         UNUserNotificationCenter.current().delegate = self
     }
 

@@ -11,7 +11,6 @@ struct SettingsView: View {
     @AppStorage("panelStyle") private var panelStyle: PanelStyle = .default
     @AppStorage("showInDock") private var showInDock = false
     @AppStorage("appLanguage") private var appLanguage = "auto"
-    @AppStorage(Analytics.enabledKey) private var analyticsEnabled = true
     @AppStorage("autoSwitchEnabled") private var autoSwitchEnabled = false
     @AppStorage("autoSwitchThreshold") private var autoSwitchThreshold = 90.0
     @State private var launchAtLogin = false
@@ -195,33 +194,6 @@ struct SettingsView: View {
                         .padding(.top, 6)
                     }
                     .frame(maxWidth: .infinity)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Divider()
-                            .padding(.bottom, 6)
-
-                        HStack {
-                            Text("Send anonymous launch counts")
-                                .font(.caption)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityHidden(true)
-                            Spacer(minLength: 12)
-                            Toggle("Send anonymous launch counts", isOn: $analyticsEnabled)
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .controlSize(.mini)
-                        }
-
-                        Text("Only launch counts and Aptabase's standard metadata are sent.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Text("Changes apply from the next launch.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.top, 24)
 
                     Spacer(minLength: 20)
 
