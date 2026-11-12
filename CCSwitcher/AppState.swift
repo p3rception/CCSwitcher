@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import Combine
 import UserNotifications
 import WidgetKit
@@ -24,9 +25,20 @@ final class AppState: ObservableObject {
     @Published var activeSessions: [SessionInfo] = []
     @Published var isLoading = false
     @Published var isLoggingIn = false
+    /// True from the start of a login flow until its task returns. Cancel
+    /// clears isLoggingIn at once for the UI, but the cancelled task still
+    /// unwinds afterwards; nothing else may start a login or touch credentials
+    /// until it has.
+    private var loginTaskActive = false
+    private var loginBusy: Bool { isLoggingIn || loginTaskActive }
+    @Published var loginAuthURL: URL?
     @Published var errorMessage: String?
+    /// A non-error outcome worth reporting in the footer (shown with success
+    /// styling). Cleared on the next refresh, like `errorMessage`.
+    @Published var infoMessage: String?
     @Published var claudeAvailable = false
     @Published var lastUsageRefresh: Date?
+    @Published var usageReportingTimezone: TimeZone = UserDefaults.standard.string(forKey: SessionUsageStore.timezonePreference).flatMap(TimeZone.init(identifier:)) ?? .current
     @Published var costSummary: CostSummary = .empty
     @Published var activityStats: ActivityStats = .empty
 
@@ -56,6 +68,14 @@ final class AppState: ObservableObject {
     private var refreshTimer: Timer?
     private var postSwitchCheck: Task<Void, Never>?
     private var lastBlockedNotice: String?
+    /// The auto-refresh interval while auto-refresh is on.
+    private var autoRefreshInterval: TimeInterval?
+    /// When the refresh timer was next due as the Mac went to sleep. The timer
+    /// is stopped while asleep, so it cannot fire in a dark wake (Power Nap)
+    /// and make requests nobody will see; on wake it picks up from here.
+    private var refreshDueBeforeSleep: Date?
+    private var sleepWakeObservers: [NSObjectProtocol] = []
+    private var hasLoadedUsageHistory = false
 
     // MARK: - Usage polling state
 
@@ -114,6 +134,9 @@ final class AppState: ObservableObject {
     private var lastAutoSwitchAt: Date?
     private var isEvaluatingAutoSwitch = false
 
+    /// The widget payload the timelines were last reloaded for.
+    private var lastReloadedWidgetData: WidgetData?
+
     // MARK: - Initialization
 
     init() {
@@ -123,6 +146,17 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - Refresh
+
+    /// Show a green success line in the panel footer, and take it down again
+    /// after a few seconds. Without the timeout the line would stay up until
+    /// the next refresh, which can be minutes away.
+    private func showInfoMessage(_ message: String) {
+        infoMessage = message
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            if self?.infoMessage == message { self?.infoMessage = nil }
+        }
+    }
 
     /// Refresh everything, then decide whether to auto-switch.
     ///
@@ -142,7 +176,7 @@ final class AppState: ObservableObject {
 
     /// Returns true only when a full refresh actually ran.
     private func refreshData() async -> Bool {
-        guard !isLoggingIn else {
+        guard !loginBusy else {
             log.info("[refresh] Skipping: login in progress")
             return false
         }
@@ -159,6 +193,7 @@ final class AppState: ObservableObject {
         lastCycleStart = Date()
         isLoading = true
         errorMessage = nil
+        infoMessage = nil
 
         claudeAvailable = await claudeService.isClaudeAvailable()
         log.info("[refresh] Claude available: \(self.claudeAvailable)")
@@ -174,26 +209,44 @@ final class AppState: ObservableObject {
         }
 
         // Passive token health check (no CLI calls, keychain reads only)
-        diagnoseTokenHealth()
+        await diagnoseTokenHealth()
 
         // Fetch usage limits for all accounts
         await fetchAllAccountUsage()
         lastUsageRefresh = Date()
 
-        usageSummary = statsParser.getUsageSummary()
-        recentActivity = statsParser.getRecentActivity(days: 7)
-        activeSessions = statsParser.getActiveSessions()
+        let statsParser = self.statsParser
+        let (summary, recent, sessions) = await Self.offMain {
+            (statsParser.getUsageSummary(), statsParser.getRecentActivity(days: 7), statsParser.getActiveSessions())
+        }
+        usageSummary = summary
+        recentActivity = recent
+        activeSessions = sessions
 
-        // JSONL parsing: walk filesystem once via the shared cache, then
-        // pull aggregated outputs. The actor's executor is off the main
-        // thread, so awaiting these does not block the UI.
-        await SessionParseCacheV2.shared.refreshFromFilesystem()
-        let cost = await costParser.getCostSummary()
-        let activity = await activityParser.getTodayStats()
-        costSummary = cost
-        activityStats = activity
+        do {
+            if !hasLoadedUsageHistory {
+                // Publish imported/stored history before the first source scan,
+                // which may need to validate many gigabytes of old transcripts.
+                usageReportingTimezone = TimeZone(identifier: try await SessionUsageStore.shared.reportingTimezoneIdentifier()) ?? usageReportingTimezone
+                costSummary = try await costParser.getCostSummary()
+                activityStats = try await activityParser.getTodayStats()
+                hasLoadedUsageHistory = true
+            }
+            let warning = try await SessionUsageStore.shared.refreshFromFilesystem()
+            usageReportingTimezone = TimeZone(identifier: try await SessionUsageStore.shared.reportingTimezoneIdentifier()) ?? usageReportingTimezone
+            let cost = try await costParser.getCostSummary()
+            let activity = try await activityParser.getTodayStats()
+            costSummary = cost
+            activityStats = activity
+            if let warning { errorMessage = warning }
+        } catch {
+            // A storage failure must not clear visible statistics or prevent
+            // unrelated account refreshes and switching from functioning.
+            errorMessage = error.localizedDescription
+            log.error("[refresh] Usage database: \(error.localizedDescription)")
+        }
 
-        log.info("[refresh] Usage: weekly=\(self.usageSummary.weeklyMessages) msgs, \(self.activeSessions.count) active sessions, today=$\(String(format: "%.2f", cost.todayCost)) turns=\(activity.conversationTurns)")
+        log.info("[refresh] Usage: weekly=\(self.usageSummary.weeklyMessages) msgs, \(self.activeSessions.count) active sessions, today=$\(String(format: "%.2f", costSummary.todayCost)) turns=\(activityStats.conversationTurns)")
 
         updateWidgetData()
         isLoading = false
@@ -202,17 +255,67 @@ final class AppState: ObservableObject {
 
     func startAutoRefresh(interval: TimeInterval = 300) {
         stopAutoRefresh()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in
-                await self.refresh()
-            }
-        }
+        autoRefreshInterval = interval
+        scheduleRefreshTimer(firstFire: Date().addingTimeInterval(interval), interval: interval)
+        observeSleepAndWake()
     }
 
     func stopAutoRefresh() {
         refreshTimer?.invalidate()
         refreshTimer = nil
+        autoRefreshInterval = nil
+        refreshDueBeforeSleep = nil
+    }
+
+    private func scheduleRefreshTimer(firstFire: Date, interval: TimeInterval) {
+        let timer = Timer(fire: firstFire, interval: interval, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in
+                await self.refresh()
+            }
+        }
+        // A refresh need not be punctual; tolerance lets the system batch the
+        // wake-up with other timers.
+        timer.tolerance = interval / 10
+        RunLoop.main.add(timer, forMode: .default)
+        refreshTimer = timer
+    }
+
+    private func observeSleepAndWake() {
+        guard sleepWakeObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        sleepWakeObservers = [
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pauseAutoRefreshForSleep() }
+            },
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resumeAutoRefreshAfterWake() }
+            },
+        ]
+    }
+
+    private func pauseAutoRefreshForSleep() {
+        guard let timer = refreshTimer else { return }
+        refreshDueBeforeSleep = timer.fireDate
+        timer.invalidate()
+        refreshTimer = nil
+        log.info("[autoRefresh] Paused for sleep")
+    }
+
+    private func resumeAutoRefreshAfterWake() {
+        guard refreshTimer == nil, let interval = autoRefreshInterval,
+              let due = refreshDueBeforeSleep else { return }
+        refreshDueBeforeSleep = nil
+        if due <= Date() {
+            // A refresh fell due while asleep. The timer used to fire it on
+            // wake, so run it now and count the next interval from here.
+            log.info("[autoRefresh] Resumed after wake; refreshing now")
+            scheduleRefreshTimer(firstFire: Date().addingTimeInterval(interval), interval: interval)
+            Task { await refresh() }
+        } else {
+            log.info("[autoRefresh] Resumed after wake")
+            scheduleRefreshTimer(firstFire: due, interval: interval)
+        }
     }
 
     // MARK: - Credential ownership
@@ -225,9 +328,48 @@ final class AppState: ObservableObject {
     /// usage on another's card and overwrote its stored token.
     private func liveCredentialOwner() -> LiveCredentialOwner {
         let accessToken = keychain.readClaudeToken().flatMap(ClaudeService.extractAccessToken(from:))
-        let claimedEmail = keychain.readOAuthAccount()?["emailAddress"]?.value as? String
-        let claimedId = claimedEmail.flatMap { email in accounts.first(where: { $0.email == email })?.id }
-        return credentialAnchor.resolveOwner(accessToken: accessToken, claimedAccountId: claimedId)
+        let claimedOAuth = keychain.readOAuthAccount()
+        let claimedEmail = claimedOAuth?["emailAddress"]?.value as? String
+        let claimedOrgId = claimedOAuth?["organizationUuid"]?.value as? String
+        return resolveLiveCredentialOwner(accessToken: accessToken, claimedEmail: claimedEmail, claimedOrgId: claimedOrgId)
+    }
+
+    /// `liveCredentialOwner()` with its two reads (a `security` subprocess and
+    /// a parse of ~/.claude.json) done off the main actor, for the refresh
+    /// cycle. Resolving against the anchor still happens here.
+    private func liveCredentialOwnerReadingOffMain() async -> LiveCredentialOwner {
+        let keychain = self.keychain
+        let (accessToken, claimedEmail, claimedOrgId) = await Self.offMain {
+            let claimedOAuth = keychain.readOAuthAccount()
+            return (keychain.readClaudeToken().flatMap(ClaudeService.extractAccessToken(from:)),
+                    claimedOAuth?["emailAddress"]?.value as? String,
+                    claimedOAuth?["organizationUuid"]?.value as? String)
+        }
+        return resolveLiveCredentialOwner(accessToken: accessToken, claimedEmail: claimedEmail, claimedOrgId: claimedOrgId)
+    }
+
+    private func resolveLiveCredentialOwner(accessToken: String?, claimedEmail: String?, claimedOrgId: String?) -> LiveCredentialOwner {
+        let claimedId = claimedEmail.flatMap { email in
+            matchAccountIndex(email: email, orgId: claimedOrgId).map { accounts[$0].id }
+        }
+        return credentialAnchor.resolveOwner(
+            accessToken: accessToken,
+            claimedAccountId: claimedId,
+            matchingBackupOwner: { [weak self] token in
+                guard let self else { return nil }
+                let matches = self.accounts.filter { account in
+                    guard let backup = self.keychain.getAccountBackup(forAccountId: account.id.uuidString),
+                          let backupToken = ClaudeService.extractAccessToken(from: backup.token) else {
+                        return false
+                    }
+                    return backupToken == token
+                }.map(\.id)
+                if let claimedId, matches.contains(claimedId) {
+                    return claimedId
+                }
+                return matches.first
+            }
+        )
     }
 
     /// Record that the live credential is `accountId`'s. Only for the moments
@@ -239,13 +381,21 @@ final class AppState: ObservableObject {
         credentialAnchor.anchor(accountId: accountId, accessToken: accessToken)
     }
 
-    /// Back up the live credential as `account`'s, but only when it really is.
-    /// Storing it otherwise overwrites one account's saved token with another's,
-    /// which survives every later switch and silently spends the wrong quota.
+    /// Run blocking keychain / file reads off the main actor. The keychain
+    /// helpers wait on a `security` subprocess or a keychain query, and the
+    /// UI would stall for as long as they take.
+    private nonisolated static func offMain<T: Sendable>(_ read: @escaping @Sendable () -> T) async -> T {
+        await Task.detached(priority: .userInitiated, operation: read).value
+    }
+
+    /// Back up the live credential as `account`'s, but only when both the live
+    /// token and `~/.claude.json` are confirmed in sync (`case .owned`).
+    /// When `.desynced`, `~/.claude.json` holds another account's `oauthAccount`,
+    /// so capturing would corrupt `account`'s saved identity block.
     @discardableResult
     private func captureLiveCredential(as account: Account) -> Bool {
-        guard liveCredentialOwner().credentialAccountId == account.id else {
-            log.warning("[capture] Live credential is not confirmed to be \(account.email)'s; skipping backup rather than storing it under the wrong account")
+        guard liveCredentialOwner() == .owned(account.id) else {
+            log.warning("[capture] Live credential is not cleanly owned by \(account.email) (desynced or unknown); skipping backup")
             return false
         }
         guard let token = keychain.readClaudeToken(),
@@ -260,11 +410,43 @@ final class AppState: ObservableObject {
 
     // MARK: - Account Management
 
+    /// The plan to record for the login `status` describes. See `AuthStatus.plan(profile:)`.
+    private func currentPlan(_ status: AuthStatus) -> String? {
+        let plan = status.plan(profile: keychain.readOAuthAccount())
+        if plan != status.subscriptionType {
+            log.info("[currentPlan] Profile plan \(plan ?? "nil") overrides credential plan \(status.subscriptionType ?? "nil")")
+        }
+        return plan
+    }
+
+    /// Locate an account by (email, orgId). The same email can belong to
+    /// multiple Teams/organizations, so matching by email alone would let a
+    /// second organization silently take over the first one's entry.
+    /// Accounts saved by older versions have no orgId (nil): fall back to
+    /// email-only matching for those; callers backfill orgId after matching.
+    private func matchAccountIndex(email: String, orgId: String?) -> Int? {
+        if let exact = accounts.firstIndex(where: { $0.email == email && $0.orgId == orgId }) {
+            return exact
+        }
+        return accounts.firstIndex(where: { $0.email == email && $0.orgId == nil })
+    }
+
+    func cancelLogin() {
+        claudeService.cancelLogin()
+        loginAuthURL = nil
+        isLoggingIn = false
+    }
+
     func addAccount() async {
         log.info("[addAccount] Starting add current account flow...")
         guard claudeAvailable else {
             errorMessage = String(localized: "Claude CLI not found", bundle: L10n.bundle)
             log.error("[addAccount] Aborted: Claude CLI not found")
+            return
+        }
+        // Same rule as loginNewAccount: one credential mutation at a time.
+        guard !isSwitching, !loginBusy else {
+            log.warning("[addAccount] Skipped: a switch or a login is in progress")
             return
         }
 
@@ -282,9 +464,11 @@ final class AppState: ObservableObject {
             }
             log.info("[addAccount] Current auth: logged in, sub=\(status.subscriptionType ?? "nil")")
 
-            if accounts.contains(where: { $0.email == email }) {
+            if let existing = matchAccountIndex(email: email, orgId: status.orgId) {
+                accounts[existing].orgId = status.orgId
+                saveAccounts()
                 errorMessage = String(localized: "Account already exists", bundle: L10n.bundle)
-                log.warning("[addAccount] Aborted: duplicate account")
+                log.warning("[addAccount] Aborted: duplicate account (same email + org)")
                 return
             }
 
@@ -292,7 +476,8 @@ final class AppState: ObservableObject {
             // live token does not belong to. Adding on that word would file
             // another account's credential under a brand-new entry.
             if let ownerId = liveCredentialOwner().credentialAccountId,
-               let owner = accounts.first(where: { $0.id == ownerId }), owner.email != email {
+               let owner = accounts.first(where: { $0.id == ownerId }),
+               (owner.email != email || (owner.orgId != nil && status.orgId != nil && owner.orgId != status.orgId)) {
                 errorMessage = String(localized: "Claude reports \(email), but the stored sign-in still belongs to \(owner.email). Switch accounts once, then add.", bundle: L10n.bundle)
                 log.error("[addAccount] Aborted: live credential belongs to \(owner.email), not \(email)")
                 return
@@ -303,7 +488,8 @@ final class AppState: ObservableObject {
                 displayName: status.orgName ?? email,
                 provider: .claudeCode,
                 orgName: status.orgName,
-                subscriptionType: status.subscriptionType,
+                orgId: status.orgId,
+                subscriptionType: currentPlan(status),
                 isActive: accounts.isEmpty
             )
             log.info("[addAccount] Created account model, id=\(account.id)")
@@ -344,13 +530,21 @@ final class AppState: ObservableObject {
         // entering while a switch is suspended mid-swap would back up the
         // WRONG live credential under the old active account's id — quietly
         // destroying that account's usable backup. Also blocks double-clicks.
-        guard !isSwitching, !isLoggingIn else {
+        guard !isSwitching, !loginBusy else {
             log.warning("[loginNewAccount] Skipped: a switch or another login is in progress")
             return
         }
 
         isLoggingIn = true
+        loginTaskActive = true
+        claudeService.beginLogin()
+        loginAuthURL = nil
         errorMessage = nil
+        infoMessage = nil
+        defer {
+            loginAuthURL = nil
+            loginTaskActive = false
+        }
 
         do {
             // 1. Back up current account (token + oauthAccount) before login overwrites them
@@ -364,12 +558,19 @@ final class AppState: ObservableObject {
 
             // 2. Run `claude auth login` — this overwrites both keychain and ~/.claude.json
             log.info("[loginNewAccount] Step 2: Running `claude auth login`...")
-            try await claudeService.login()
+            try await claudeService.login { [weak self] url in
+                Task { @MainActor in
+                    self?.loginAuthURL = url
+                }
+            }
             log.info("[loginNewAccount] Step 2: Login process completed")
 
             // 3. Read the new identity from ~/.claude.json
             log.info("[loginNewAccount] Step 3: Reading post-login state...")
             let status = try await claudeService.getAuthStatus()
+            // cancelLogin() clears isLoggingIn; a Cancel during the status read
+            // must stop the flow before any credential or account change.
+            guard isLoggingIn else { throw CancellationError() }
             guard status.loggedIn else {
                 errorMessage = String(localized: "Login did not complete", bundle: L10n.bundle)
                 log.error("[loginNewAccount] Step 3: Not logged in after login!")
@@ -391,8 +592,8 @@ final class AppState: ObservableObject {
             // using. The capture CAN also fail (e.g. the backup store refuses
             // writes while unreadable); claiming "credentials refreshed" then
             // would leave a stale backup behind an explicit success message.
-            if let existing = accounts.firstIndex(where: { $0.email == email }) {
-                log.info("[loginNewAccount] Step 4: Account already exists, refreshing backup and marking it active")
+            if let existing = matchAccountIndex(email: email, orgId: status.orgId) {
+                log.info("[loginNewAccount] Step 4: Account already exists (email + org), refreshing backup and marking it active")
                 // A just-completed login is itself the proof of ownership — the
                 // CLI minted this credential for this account — so capture and
                 // re-anchor directly instead of asking the (now superseded) anchor.
@@ -401,6 +602,9 @@ final class AppState: ObservableObject {
                 for i in accounts.indices {
                     accounts[i].isActive = (i == existing)
                 }
+                accounts[existing].orgId = status.orgId
+                accounts[existing].orgName = status.orgName
+                accounts[existing].subscriptionType = currentPlan(status)
                 accounts[existing].lastUsed = Date()
                 activeAccount = accounts[existing]
                 // A login is a deliberate account choice; grant it the same
@@ -408,7 +612,7 @@ final class AppState: ObservableObject {
                 lastAutoSwitchAt = Date()
                 saveAccounts()
                 if captured {
-                    errorMessage = String(localized: "Account already exists - credentials refreshed", bundle: L10n.bundle)
+                    showInfoMessage(String(localized: "Account already exists - credentials refreshed", bundle: L10n.bundle))
                 } else {
                     log.error("[loginNewAccount] Step 4: Backup capture FAILED for existing account")
                     errorMessage = String(localized: "Could not capture credentials", bundle: L10n.bundle)
@@ -423,7 +627,8 @@ final class AppState: ObservableObject {
                 displayName: status.orgName ?? email,
                 provider: .claudeCode,
                 orgName: status.orgName,
-                subscriptionType: status.subscriptionType,
+                orgId: status.orgId,
+                subscriptionType: currentPlan(status),
                 isActive: true
             )
             log.info("[loginNewAccount] Step 5: Created account, id=\(account.id)")
@@ -450,8 +655,13 @@ final class AppState: ObservableObject {
             log.info("[loginNewAccount] Step 6: New account active. Total: \(self.accounts.count)")
 
             isLoggingIn = false
+            // Credential work is finished; let refresh() run.
+            loginTaskActive = false
             await refresh()
             log.info("[loginNewAccount] ===== Login completed =====")
+        } catch is CancellationError {
+            isLoggingIn = false
+            log.info("[loginNewAccount] Login cancelled by user")
         } catch {
             errorMessage = error.localizedDescription
             isLoggingIn = false
@@ -503,7 +713,7 @@ final class AppState: ObservableObject {
         // One credential mutation at a time: a switch already in flight (its
         // awaits leave the main actor free) or a running login must finish
         // before another switch may touch the keychain and ~/.claude.json.
-        guard !isSwitching, !isLoggingIn else {
+        guard !isSwitching, !loginBusy else {
             log.warning("[switchTo] Skipped: another switch or a login is in progress")
             return
         }
@@ -554,10 +764,10 @@ final class AppState: ObservableObject {
         lastAutoSwitchAt = Date()
 
         // Whether the credential about to be backed up really is the outgoing
-        // account's. Resolved here, where the account list lives, and handed
-        // down for the same reason `targetBackup` is: the switch must not
-        // re-derive it from the identity block one layer lower.
-        let liveCredentialIsSource = liveCredentialOwner().credentialAccountId == currentActive.id
+        // account's AND ~/.claude.json is still in sync with it (`.owned`).
+        // If `.desynced`, ~/.claude.json carries another account's identity block,
+        // so Step 1 must skip overwriting the outgoing account's backup.
+        let liveCredentialIsSource = liveCredentialOwner() == .owned(currentActive.id)
 
         isLoading = true
         do {
@@ -710,7 +920,7 @@ final class AppState: ObservableObject {
     /// burst the round-robin exists to prevent.
     private func evaluateAutoSwitch() async {
         guard autoSwitchEnabled, !isEvaluatingAutoSwitch else { return }
-        guard !isLoggingIn, !isSwitching, let active = activeAccount else { return }
+        guard !loginBusy, !isSwitching, let active = activeAccount else { return }
 
         // Cooldown: never auto-switch more than once per window.
         if let last = lastAutoSwitchAt, Date().timeIntervalSince(last) < autoSwitchCooldown {
@@ -768,7 +978,7 @@ final class AppState: ObservableObject {
             // login starting, a timer-tick refresh beginning, or a manual switch
             // the user just clicked (which updates `activeAccount` only after
             // its subprocess work finishes — hence the explicit isSwitching).
-            guard !isLoggingIn, !isRefreshing, !isSwitching, activeAccount?.id == active.id else {
+            guard !loginBusy, !isRefreshing, !isSwitching, activeAccount?.id == active.id else {
                 log.info("[autoSwitch] State changed during verification; standing down")
                 return
             }
@@ -854,13 +1064,21 @@ final class AppState: ObservableObject {
         }
         // One credential mutation at a time — see loginNewAccount for why a
         // login during a suspended switch destroys a backup.
-        guard !isSwitching, !isLoggingIn else {
+        guard !isSwitching, !loginBusy else {
             log.warning("[reauth] Skipped: a switch or another login is in progress")
             return
         }
 
         isLoggingIn = true
+        loginTaskActive = true
+        claudeService.beginLogin()
+        loginAuthURL = nil
         errorMessage = nil
+        infoMessage = nil
+        defer {
+            loginAuthURL = nil
+            loginTaskActive = false
+        }
 
         do {
             // 1. Back up current active account before login overwrites it
@@ -871,10 +1089,17 @@ final class AppState: ObservableObject {
 
             // 2. Run login
             log.info("[reauth] Running `claude auth login`...")
-            try await claudeService.login()
+            try await claudeService.login { [weak self] url in
+                Task { @MainActor in
+                    self?.loginAuthURL = url
+                }
+            }
 
             // 3. Verify the login result matches the target account
             let status = try await claudeService.getAuthStatus()
+            // cancelLogin() clears isLoggingIn; a Cancel during the status read
+            // must stop the flow before any credential or account change.
+            guard isLoggingIn else { throw CancellationError() }
             guard status.loggedIn else {
                 errorMessage = String(localized: "Login did not complete", bundle: L10n.bundle)
                 isLoggingIn = false
@@ -894,6 +1119,16 @@ final class AppState: ObservableObject {
                 return
             }
 
+            // The same email can belong to multiple organizations: make sure the
+            // login landed on THIS entry's organization, so another Team's
+            // credentials don't get stored under it.
+            if let expectedOrg = account.orgId, let gotOrg = status.orgId, expectedOrg != gotOrg {
+                errorMessage = String(localized: "Logged in to organization \(status.orgName ?? gotOrg), but expected \(account.orgName ?? expectedOrg). Credentials not updated.", bundle: L10n.bundle)
+                log.error("[reauth] Org mismatch: got \(gotOrg), expected \(expectedOrg)")
+                isLoggingIn = false
+                return
+            }
+
             // 4. Capture the fresh token. The login just proved this credential
             // is this account's, so it also re-anchors — this is the way out of
             // a desync the user is told to take.
@@ -908,7 +1143,8 @@ final class AppState: ObservableObject {
             // fail while the UI claimed everything was refreshed.
             if let index = accounts.firstIndex(where: { $0.id == account.id }) {
                 accounts[index].orgName = status.orgName
-                accounts[index].subscriptionType = status.subscriptionType
+                accounts[index].orgId = status.orgId
+                accounts[index].subscriptionType = currentPlan(status)
 
                 // Mark this account as active (it's what the CLI is now using)
                 for i in accounts.indices {
@@ -922,6 +1158,8 @@ final class AppState: ObservableObject {
             }
 
             isLoggingIn = false
+            // Credential work is finished; let refresh() run.
+            loginTaskActive = false
             await refresh()
             if captured {
                 log.info("[reauth] ===== Re-authentication completed =====")
@@ -930,6 +1168,9 @@ final class AppState: ObservableObject {
                 errorMessage = String(localized: "Could not capture credentials", bundle: L10n.bundle)
                 log.error("[reauth] ===== Re-authentication finished, but the backup capture FAILED =====")
             }
+        } catch is CancellationError {
+            isLoggingIn = false
+            log.info("[reauth] Re-authentication cancelled by user")
         } catch {
             errorMessage = error.localizedDescription
             isLoggingIn = false
@@ -1099,7 +1340,8 @@ final class AppState: ObservableObject {
         // account, and only that account's card may be filled from it. Reading
         // it for whoever the identity block currently names is what put one
         // account's percentages on the other's card for hours.
-        let liveCredentialOwnerId = liveCredentialOwner().credentialAccountId
+        let liveCredentialOwnerId = await liveCredentialOwnerReadingOffMain().credentialAccountId
+        let keychain = self.keychain
 
         var isFirstRequest = true
         for account in targets {
@@ -1117,9 +1359,10 @@ final class AppState: ObservableObject {
                     accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: false, message: String(localized: "Can't tell which account the current sign-in belongs to. Switch accounts once to re-sync.", bundle: L10n.bundle))
                     continue
                 }
-                tokenJSON = keychain.readClaudeToken()
+                tokenJSON = await Self.offMain { keychain.readClaudeToken() }
             } else {
-                tokenJSON = keychain.getAccountBackup(forAccountId: account.id.uuidString)?.token
+                let accountId = account.id.uuidString
+                tokenJSON = await Self.offMain { keychain.getAccountBackup(forAccountId: accountId)?.token }
             }
             guard let tokenJSON, let accessToken = ClaudeService.extractAccessToken(from: tokenJSON) else {
                 log.warning("[fetchUsage] No token for \(account.email), skipping")
@@ -1165,7 +1408,7 @@ final class AppState: ObservableObject {
                         // re-anchor to the same account — otherwise the anchor
                         // goes stale and the next cycle falls back to believing
                         // the identity block again.
-                        if let refreshedJSON = keychain.readClaudeToken(),
+                        if let refreshedJSON = await Self.offMain({ keychain.readClaudeToken() }),
                            let refreshedToken = ClaudeService.extractAccessToken(from: refreshedJSON) {
                             credentialAnchor.anchor(accountId: account.id, accessToken: refreshedToken)
                             if let usage = await usageRespectingParking(accessToken: refreshedToken, account: account) {
@@ -1234,15 +1477,29 @@ final class AppState: ObservableObject {
     }
 
     /// Passive health check — verifies backup existence and identity consistency.
-    private func diagnoseTokenHealth() {
+    /// Logging only; its keychain and ~/.claude.json reads run off the main actor.
+    private func diagnoseTokenHealth() async {
+        let accounts = self.accounts
         guard !accounts.isEmpty else { return }
 
         log.info("[diagnose] === Health Check ===")
-        log.info("[diagnose] Accounts: \(self.accounts.count), active: \(self.activeAccount?.email ?? "none")")
+        log.info("[diagnose] Accounts: \(accounts.count), active: \(self.activeAccount?.email ?? "none")")
+
+        let keychain = self.keychain
+        let accountIds = accounts.map(\.id.uuidString)
+        let (liveEmail, backups) = await Self.offMain {
+            let liveEmail = keychain.readOAuthAccount().map { ($0["emailAddress"]?.value as? String) ?? "?" }
+            let backups = accountIds.map { id in
+                keychain.getAccountBackup(forAccountId: id).map { backup in
+                    (email: (backup.oauthAccount["emailAddress"]?.value as? String) ?? "?",
+                     usable: backup.hasUsableCredentials)
+                }
+            }
+            return (liveEmail, backups)
+        }
 
         // Check live oauthAccount identity
-        if let liveOAuth = keychain.readOAuthAccount() {
-            let liveEmail = (liveOAuth["emailAddress"]?.value as? String) ?? "?"
+        if let liveEmail {
             log.info("[diagnose] Live oauthAccount: \(liveEmail)")
         } else {
             log.warning("[diagnose] Live oauthAccount: MISSING")
@@ -1252,24 +1509,23 @@ final class AppState: ObservableObject {
         // credential is actually sitting next to it. When they disagree, every
         // number on the cards is suspect — say so here rather than leaving it
         // to be reconstructed from percentages later.
-        switch liveCredentialOwner() {
+        switch await liveCredentialOwnerReadingOffMain() {
         case .owned(let id):
-            log.info("[diagnose] Live credential belongs to: \(self.accounts.first(where: { $0.id == id })?.email ?? id.uuidString)")
+            log.info("[diagnose] Live credential belongs to: \(accounts.first(where: { $0.id == id })?.email ?? id.uuidString)")
         case .desynced(_, let credential):
-            log.warning("[diagnose] DESYNCED: identity block and live credential disagree; credential is \(self.accounts.first(where: { $0.id == credential })?.email ?? credential.uuidString)'s")
+            log.warning("[diagnose] DESYNCED: identity block and live credential disagree; credential is \(accounts.first(where: { $0.id == credential })?.email ?? credential.uuidString)'s")
         case .unknown:
             log.warning("[diagnose] Live credential owner: UNKNOWN")
         }
 
         // Check each account has a backup
-        for account in accounts {
-            if let backup = keychain.getAccountBackup(forAccountId: account.id.uuidString) {
-                let backupEmail = (backup.oauthAccount["emailAddress"]?.value as? String) ?? "?"
+        for (account, backup) in zip(accounts, backups) {
+            if let backup {
                 // The email lives in `oauthAccount`, and an emptied backup keeps
                 // that block intact, so checking it alone reports a backup that
                 // cannot log anyone in as healthy.
-                if backup.hasUsableCredentials {
-                    log.info("[diagnose] Backup [\(account.email)]: OK (email=\(backupEmail))")
+                if backup.usable {
+                    log.info("[diagnose] Backup [\(account.email)]: OK (email=\(backup.email))")
                 } else {
                     log.warning("[diagnose] Backup [\(account.email)]: EMPTY — metadata is intact but the token carries no OAuth secret; switch will fail until re-authenticated")
                 }
@@ -1287,6 +1543,7 @@ final class AppState: ObservableObject {
         let widgetAccounts = accounts.map { account in
             let usage = accountUsage[account.id]
             let error = accountUsageErrors[account.id]
+            let modelWeekly = usage?.modelScopedWeekly
             return WidgetAccountData(
                 email: account.displayEmail(obfuscated: !UserDefaults.standard.bool(forKey: "showFullEmail")),
                 displayName: account.effectiveDisplayName(obfuscated: !UserDefaults.standard.bool(forKey: "showFullEmail")),
@@ -1296,6 +1553,9 @@ final class AppState: ObservableObject {
                 sessionResetTime: usage?.fiveHour?.resetTimeString,
                 weeklyUtilization: usage?.sevenDay?.utilization,
                 weeklyResetTime: usage?.sevenDay?.resetTimeString,
+                modelWeeklyLabel: modelWeekly?.modelName,
+                modelWeeklyUtilization: modelWeekly?.window.utilization,
+                modelWeeklyResetTime: modelWeekly?.window.resetTimeString,
                 extraUsageEnabled: usage?.extraUsage?.isEnabled,
                 hasError: error != nil,
                 errorMessage: error?.message
@@ -1311,9 +1571,22 @@ final class AppState: ObservableObject {
             modelUsage: activityStats.modelUsage,
             lastUpdated: Date()
         )
-        data.save()
-        WidgetCenter.shared.reloadAllTimelines()
-        log.debug("[updateWidgetData] Widget data saved and timelines reloaded")
+        // A reload makes WidgetKit re-render every placed widget and counts
+        // against the system's reload budget, so only ask for one when what
+        // the widget shows changed. The file is still rewritten every time,
+        // so the widget's own periodic reload picks up the newer timestamp.
+        let reload = lastReloadedWidgetData.map { !data.hasSameContent(as: $0) } ?? true
+        if reload { lastReloadedWidgetData = data }
+        // The payload is built on the main actor (it reads @Published state),
+        // but the write itself must not be: the first write into the App Group
+        // container after launch can block in `open()` for tens of seconds,
+        // which used to freeze the menu bar for exactly that long.
+        Task.detached(priority: .utility) {
+            await data.saveInBackground()
+            guard reload else { return }
+            WidgetCenter.shared.reloadAllTimelines()
+            log.debug("[updateWidgetData] Widget data saved and timelines reloaded")
+        }
     }
 
     // MARK: - Persistence
@@ -1330,7 +1603,10 @@ final class AppState: ObservableObject {
     }
 
     private func saveAccounts(refreshWidget: Bool = false) {
-        if let data = try? JSONEncoder().encode(accounts) {
+        // Called on every refresh (updateActiveAccount), usually with nothing
+        // changed; skip the write, which UserDefaults would sync to disk.
+        if let data = try? JSONEncoder().encode(accounts),
+           data != UserDefaults.standard.data(forKey: accountsKey) {
             UserDefaults.standard.set(data, forKey: accountsKey)
             log.debug("[saveAccounts] Saved \(self.accounts.count) accounts to UserDefaults")
         }
@@ -1359,12 +1635,13 @@ final class AppState: ObservableObject {
             return
         }
 
-        if let index = accounts.firstIndex(where: { $0.email == email }) {
+        if let index = matchAccountIndex(email: email, orgId: status.orgId) {
             for i in accounts.indices {
                 accounts[i].isActive = (i == index)
             }
             accounts[index].orgName = status.orgName
-            accounts[index].subscriptionType = status.subscriptionType
+            accounts[index].orgId = status.orgId
+            accounts[index].subscriptionType = currentPlan(status)
             activeAccount = accounts[index]
             saveAccounts()
             log.info("[updateActiveAccount] Matched existing account at index \(index)")
@@ -1374,7 +1651,8 @@ final class AppState: ObservableObject {
                 displayName: status.orgName ?? email,
                 provider: .claudeCode,
                 orgName: status.orgName,
-                subscriptionType: status.subscriptionType,
+                orgId: status.orgId,
+                subscriptionType: currentPlan(status),
                 isActive: true
             )
             accounts.append(account)

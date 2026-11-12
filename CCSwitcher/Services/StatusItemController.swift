@@ -2,31 +2,32 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// Owns the menu-bar `NSStatusItem` and its click-through `NSPopover`.
+/// Owns the menu-bar `NSStatusItem` and its floating panel (see `PopoverController`).
 ///
 /// We use `NSStatusItem` directly instead of SwiftUI's `MenuBarExtra` because
 /// `MenuBarExtra`'s label is constrained to a single menu-bar-height element
 /// and clips taller / multi-element content. Hosting a SwiftUI view inside the
 /// status item's button (the pattern iStats / Stats use) lifts that limit.
 @MainActor
-final class StatusItemController: NSObject, NSPopoverDelegate {
+final class StatusItemController: NSObject {
     private var statusItem: NSStatusItem?
-    private var popover: NSPopover?
+    private var popover: PopoverController?
     // Strongly retained: NSHostingController drives the SwiftUI update loop.
     private var stripController: NSHostingController<AnyView>?
-    private var popoverController: NSHostingController<AnyView>?
     private var appState: AppState?
     private var menuBarConfig: MenuBarConfig?
+    private var updateChecker: UpdateChecker?
     private var currentLocale: Locale = .autoupdatingCurrent
     private var stripRefreshCancellables = Set<AnyCancellable>()
     private var isStripRefreshScheduled = false
     private var installed = false
 
-    func install(appState: AppState, config: MenuBarConfig, locale: Locale) {
+    func install(appState: AppState, config: MenuBarConfig, updateChecker: UpdateChecker, locale: Locale) {
         guard !installed else { return }
         installed = true
         self.appState = appState
         self.menuBarConfig = config
+        self.updateChecker = updateChecker
         self.currentLocale = locale
 
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -64,26 +65,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.animates = false
-        let popoverController = NSHostingController(
-            rootView: AnyView(
-                MainMenuView()
-                    .environmentObject(appState)
-                    .environmentObject(config)
-                    .environment(\.locale, locale)
-            )
+        self.popover = PopoverController(
+            appState: appState,
+            config: config,
+            locale: locale,
+            statusItem: statusItem
         )
-        if #available(macOS 13.0, *) {
-            popoverController.sizingOptions = [.preferredContentSize]
-        } else {
-            popoverController.preferredContentSize = NSSize(width: 360, height: 520)
-        }
-        popover.contentViewController = popoverController
-        popover.delegate = self
-        self.popover = popover
-        self.popoverController = popoverController
     }
 
     /// Update the locale environment on all hosted SwiftUI views.
@@ -92,29 +79,69 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         currentLocale = locale
         guard let appState, let config = menuBarConfig else { return }
         stripController?.rootView = makeStripView(appState: appState, config: config, locale: locale)
-        popoverController?.rootView = AnyView(
-            MainMenuView()
-                .environmentObject(appState)
-                .environmentObject(config)
-                .environment(\.locale, locale)
-        )
+        popover?.updateRoot(appState: appState, config: config, locale: locale)
     }
 
     @objc private func togglePopover(_ sender: NSStatusBarButton) {
-        guard let popover else { return }
-        if let event = NSApp.currentEvent,
-           event.type == .rightMouseUp || event.modifierFlags.contains(.option) {
-            popover.performClose(sender)
+        if NSApp.currentEvent?.type == .rightMouseUp {
+            popover?.hide()
+            showContextMenu()
+        } else if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
+            popover?.hide()
             Task { await appState?.switchToNextAccount() }
-            return
-        }
-        if popover.isShown {
-            popover.performClose(sender)
         } else {
-            NotificationCenter.default.post(name: .ccswitcherPopoverWillShow, object: nil)
-            popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
+            popover?.toggle()
         }
+    }
+
+    /// Right-click menu on the status item: quick actions without opening the panel.
+    private func showContextMenu() {
+        guard let statusItem else { return }
+        let menu = NSMenu()
+        menu.addItem(menuItem(String(localized: "Refresh", bundle: L10n.bundle), #selector(refreshFromMenu), key: "r"))
+        menu.addItem(menuItem(String(localized: "Check for Updates", bundle: L10n.bundle), #selector(checkForUpdatesFromMenu), key: ""))
+        menu.addItem(menuItem(String(localized: "Settings", bundle: L10n.bundle), #selector(openSettingsFromMenu), key: ","))
+        menu.addItem(.separator())
+        menu.addItem(menuItem(String(localized: "Feedback", bundle: L10n.bundle), #selector(openFeedbackFromMenu), key: ""))
+        menu.addItem(menuItem(String(localized: "More Apps by Author", bundle: L10n.bundle), #selector(openAuthorWebsiteFromMenu), key: ""))
+        menu.addItem(.separator())
+        menu.addItem(menuItem(String(localized: "Quit CCSwitcher", bundle: L10n.bundle), #selector(quitFromMenu), key: "q"))
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    private func menuItem(_ title: String, _ action: Selector, key: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = self
+        return item
+    }
+
+    @objc private func refreshFromMenu() {
+        guard let appState else { return }
+        Task { await appState.refresh() }
+    }
+
+    @objc private func openSettingsFromMenu() {
+        NSApp.activate(ignoringOtherApps: true)
+        NotificationCenter.default.post(name: .ccswitcherOpenSettings, object: nil)
+    }
+
+    @objc private func checkForUpdatesFromMenu() {
+        NSApp.activate(ignoringOtherApps: true)
+        updateChecker?.checkForUpdates(manual: true)
+    }
+
+    @objc private func openFeedbackFromMenu() {
+        if let url = URL(string: "https://github.com/XueshiQiao/CCSwitcher/issues") { NSWorkspace.shared.open(url) }
+    }
+
+    @objc private func openAuthorWebsiteFromMenu() {
+        if let url = URL(string: "https://xueshi.dev") { NSWorkspace.shared.open(url) }
+    }
+
+    @objc private func quitFromMenu() {
+        NSApplication.shared.terminate(nil)
     }
 
     private func makeStripView(appState: AppState, config: MenuBarConfig, locale: Locale) -> AnyView {
@@ -124,7 +151,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
                 appState: appState,
                 config: config,
                 onWidth: { [weak statusItem] width in
-                    statusItem?.length = max(width, 1)
+                    // Every assignment re-lays out the status item, even an
+                    // unchanged one, and the strip is rebuilt on each change.
+                    let length = max(width, 1)
+                    if let statusItem, statusItem.length != length {
+                        statusItem.length = length
+                    }
                 }
             )
             .environment(\.locale, locale)
@@ -143,6 +175,19 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             .store(in: &stripRefreshCancellables)
 
         config.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.scheduleStripRefresh()
+                }
+            }
+            .store(in: &stripRefreshCancellables)
+
+        // @AppStorage settings the strip reads (e.g. "Show full email") used to
+        // be picked up by its 3-second poll; that tick is now once a minute.
+        // The notification is posted on whatever thread wrote the default, and
+        // this sink is main-actor code: Swift 6 traps if it runs anywhere else.
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 Task { @MainActor in
                     self?.scheduleStripRefresh()

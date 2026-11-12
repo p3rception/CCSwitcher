@@ -1,119 +1,181 @@
-### Hide the head icon in the menu bar
+### More in the menu bar icon's right-click menu
 
-**Settings → Menu Bar → Show head icon in menu bar** switches the brain icon off, so the strip shows only the readings you chose. Useful when your menu bar is crowded.
+Right-click the CCSwitcher icon in the menu bar and you now also see:
 
-### Pick your own limit bar colors (opt-in)
+- **Check for Updates** — look for a new version right away, without opening Settings.
+- **Feedback** — opens the CCSwitcher issues page on GitHub, where you can report a problem or ask for a feature.
+- **More Apps by Author** — opens xueshi.dev, where the other apps by the same author are listed.
 
-Turn on **Customize limit bar colors** in Settings → Menu Bar and you can set the session bar, the weekly bar, and a low-remaining warning color separately — plus how much quota has to be left before the warning color takes over.
+#### Included from v2.1.3
 
-Off by default, and while it is off the bars look exactly as they always have: the menu-bar bars stay monochrome so they follow a light or dark menu bar and turn red only above 90% used, and the Usage dashboard keeps its green / orange / red steps at 60% and 90%.
+### Much lower CPU use while the app sits idle
+
+With the panel closed, CCSwitcher kept about 3–8% of a CPU core busy, and one report measured it climbing to 97% after 18 hours of uptime. The cause was that the closed panel's content stayed alive and kept redrawing itself with nothing on screen, on every refresh and for every spinner and pulsing dot. Now the panel's content is only built while the panel is open, so a closed panel costs almost nothing. On our test Mac, the 60-second average CPU use with the panel closed went from about 3.0% to about 0.1%.
+
+Other small changes with the same goal:
+
+- The menu bar strip updates once a minute instead of every 3 seconds.
+- `claude --version` is not run on every refresh any more, only when the `claude` file changes. `claude auth status` still runs on every refresh, so which account is signed in is never out of date.
+- Keychain and file reads during a refresh no longer block the panel.
+- The widget reloads only when what it shows has changed.
+- The refresh timer pauses while the Mac sleeps and refreshes right away on wake if one is due.
+
+What you may notice: when you reopen the panel, the scroll position and an unfinished label edit are reset. The selected tab and the panel size are kept.
 
 ### Thanks
 
-- **[@kyoubelyu](https://github.com/kyoubelyu)** — the menu bar icon toggle and the custom limit bar colors ([#20](https://github.com/XueshiQiao/CCSwitcher/pull/20)).
+- **[@ANGELBERRIOS23](https://github.com/ANGELBERRIOS23)** — the idle CPU work above ([#47](https://github.com/XueshiQiao/CCSwitcher/pull/47)).
+- **[@FXeio](https://github.com/FXeio)** — for measuring the closed panel's CPU use over many hours and tracking it down to the panel content staying alive ([#56](https://github.com/XueshiQiao/CCSwitcher/pull/56)).
 
-### Included from v1.11.0
+#### Included from v2.1.2
 
-Released less than an hour before this one, so you may be updating straight past it.
+### Usage data no longer fails with "UNIQUE constraint failed"
 
-#### Auto-switch before you hit the limit (opt-in)
+Some people saw a SQLite error at the bottom of the panel after switching accounts (`19 UNIQUE constraint failed`), and deleting `usage.sqlite` did not help. The cause was the one-time import of the old usage cache (`session-parse-cache-v2.json`): when that cache listed the same message twice, or the same file under two paths, the import stopped, and it stopped again every time the app opened the database. The import now keeps the larger of two duplicate messages and skips a file it already imported, so it finishes. Thanks to **[@pbakkerasfaudits](https://github.com/pbakkerasfaudits)** for reporting it ([#55](https://github.com/XueshiQiao/CCSwitcher/issues/55)).
 
-Turn it on in **Settings → General → Auto-switch** and CCSwitcher moves you to the account with the most quota left once the active one reaches your chosen threshold (default 90%). Off by default — nothing changes unless you enable it.
+#### Included from v2.1.1
 
-It checks before it leaps: an account with no recent reading is never chosen, readings whose usage window has already reset are ignored, and the account it picked is re-checked immediately before the switch. After you switch or log in yourself, it leaves your choice alone for five minutes.
+### Fixes and polish
 
-#### Usage polling that survives rate limits
+- **Removing an account now asks first.** The Cancel and Remove buttons appear right in the row, in both the Classic and the 2.0 styles.
+- **Your plan is read from your account profile**, so it no longer stays stale after you change plans.
+- **"Account already exists - credentials refreshed" is shown as a success**, in green, and takes itself down after a few seconds. It used to look like an error and stay up.
+- **Long error messages show up to three lines** in the footer, with the full text as a tooltip.
+- **The Usage tab explains what to do when no account is added yet**, instead of "Usage data unavailable".
+- **Keyboard shortcuts in the panel:** ⌘1, ⌘2 and ⌘3 pick the Usage, Costs and Accounts tabs, ⌘R refreshes, ⌘, opens Settings.
+- **Better VoiceOver and Reduce Motion support**, and fainter text is easier to read.
+- **Clicking the very top edge of the menu bar icon now closes the panel**, like clicking the middle does.
+- **`~/.claude.json` is written more carefully:** it keeps its private permissions, a symlink to it is followed instead of replaced, and a change the Claude CLI makes while we write is not overwritten. Email addresses no longer appear in the log file.
 
-The usage endpoint limits requests hard, and polling every account at once tripped it constantly — leaving *API Rate Limited* on screen instead of numbers. Accounts are now polled in turn, rate-limited accounts are left alone until the server says they may be asked again, and the last known figures stay on screen instead of vanishing.
+### A smaller download
 
-Because of that, a card can be showing a reading from a few minutes ago, so cards now say **"Updated Xm ago"** once a figure is no longer fresh.
+The app is about a third smaller (the signed download goes from about 10.8 MB to 7.2 MB). Debug symbols are stripped, two unused images are gone, and so are two Sparkle helper services that only sandboxed apps use. Updating still works the same way.
 
-Backup accounts also refresh their own sign-in quietly now, instead of sitting in a permanent *Token expired* state between switches.
+### Thanks
 
-#### Account switching no longer fails for no reason
+- **[@ANGELBERRIOS23](https://github.com/ANGELBERRIOS23)** — the account removal confirmation, accessibility and keyboard fixes, the safer `~/.claude.json` write, the smaller build, the unit tests and the menu bar icon fix ([#48](https://github.com/XueshiQiao/CCSwitcher/pull/48), [#51](https://github.com/XueshiQiao/CCSwitcher/pull/51), [#52](https://github.com/XueshiQiao/CCSwitcher/pull/52), [#53](https://github.com/XueshiQiao/CCSwitcher/pull/53), [#54](https://github.com/XueshiQiao/CCSwitcher/pull/54)).
 
-Since Claude Code 2.1.x, switching could fail with *"expected you@example.com but got unknown"*, and neither removing the account nor logging in again helped. Nothing was actually wrong: `claude auth status` simply omits the account identity when the CLI is authenticating through something other than your stored claude.ai login — an `ANTHROPIC_AUTH_TOKEN`, an `apiKeyHelper`, a token file, or a third-party provider. CCSwitcher now recognises that, verifies the switch against its own records, and tells you which credential source is taking precedence.
+#### Included from v2.1.0
 
-#### Your saved logins are much harder to lose
+#### The classic interface is back
 
-All accounts' saved logins live in one Keychain record. Previously a single failed *read* of that record — a denied Keychain prompt, a locked screen — was treated as "there is nothing there", and the next save would overwrite the record with just one account, permanently destroying every other account's saved login. The app now refuses to write when it could not read first, so the worst case is "try again shortly" rather than "log in to everything again".
+The menu bar panel looks like 1.x again by default. Everything added in 2.0 is still there, including the model-specific weekly limit, the Switch button on the Usage tab, and Copy Login URL / Cancel while logging in.
 
-A sign-in that gets renewed but cannot be saved is now reported honestly instead of being silently assumed to have worked, and a login token can no longer end up in the app's log file if Anthropic changes their response format.
+Prefer the 2.0 look? Pick it in **Settings → General → Appearance → Panel style**:
+
+- **Classic** — the 1.x interface (default)
+- **Warm** — the 2.0 design
+- **Translucent** — the 2.0 layout on the system material, so the desktop shows through
+- **Claude** — flat and neutral, with plain cards and quieter colours
+
+#### Numbers in your language
+
+Costs, token counts, percentages and dates now follow your language and region (for example `12,35 $` in German). The Daily History list names the currency once in its heading instead of on every row.
+
+#### Translations
+
+Text that was still in English in every language is now translated, and German, French, Japanese, Chinese and Spanish have every string.
 
 #### Fixes
 
-- The app could crash outright when an account or organisation name contained emoji or Chinese characters.
-- Masking now works on the real email field, so non-ASCII and unusual address forms are hidden too — while organisation names that merely look email-shaped are never mangled.
-- Logging into an account you had already added now marks it active immediately, instead of showing the previous account for up to ten minutes.
-- Two account switches, or a switch and a login, can no longer run at once and leave credentials half-swapped.
-- Error messages distinguish "you need to sign in again" from "this is temporary, it will retry".
-- An account with no active subscription now says so, instead of showing a generic failure.
-- Seven interface texts that always appeared in English are now translated in all five languages.
+- Clicking the menu bar icon a second time now closes the panel.
+- "1 sessions" now reads "1 session".
 
 #### Thanks
 
-- **[@AlexDesign420](https://github.com/AlexDesign420)** — traced the switching failure ([#18](https://github.com/XueshiQiao/CCSwitcher/issues/18)) to its root cause in the Claude Code CLI itself and fixed it ([#23](https://github.com/XueshiQiao/CCSwitcher/pull/23)).
-- **[@appalexhu](https://github.com/appalexhu)** — rate-limit-resilient usage polling ([#22](https://github.com/XueshiQiao/CCSwitcher/pull/22)) and proactive auto-switch ([#21](https://github.com/XueshiQiao/CCSwitcher/pull/21)).
+- **[@ANGELBERRIOS23](https://github.com/ANGELBERRIOS23)** — panel styles, locale formats, the translations and the second-click fix ([#43](https://github.com/XueshiQiao/CCSwitcher/pull/43), [#44](https://github.com/XueshiQiao/CCSwitcher/pull/44), [#45](https://github.com/XueshiQiao/CCSwitcher/pull/45), [#49](https://github.com/XueshiQiao/CCSwitcher/pull/49)).
+- **[@binjto-boop](https://github.com/binjto-boop)** — for asking for the classic interface back ([#50](https://github.com/XueshiQiao/CCSwitcher/issues/50)).
 
 ---
 
-### 隐藏菜单栏上的头像图标
+### 菜单栏图标的右键菜单里多了几项
 
-在**设置 → Menu Bar → 在菜单栏显示头像图标**中关掉它，菜单栏就只显示你选中的用量数据。菜单栏挤的时候很有用。
+在菜单栏上右键点 CCSwitcher 的图标，现在还会看到：
 
-### 自定义额度条颜色（可选，默认关闭）
+- **检查更新** —— 不用打开设置，直接检查有没有新版本。
+- **反馈问题** —— 打开 GitHub 上 CCSwitcher 的 issues 页面，可以在那里报告问题或提需求。
+- **作者的更多应用** —— 打开 xueshi.dev，那里列着同一位作者做的其他应用。
 
-在设置 → Menu Bar 中开启**自定义额度条颜色**后，可以分别设定会话条、每周条、以及剩余额度不足时的警告色，还能调整「剩余多少才算不足」的阈值。
+#### 包含 v2.1.3 的更新
 
-默认关闭，不开启时两个条的外观和以前完全一样：菜单栏里的条保持单色，会跟随菜单栏的明暗自动反色，只在用量超过 90% 时变红；用量面板里的条也保留 60% 与 90% 两档的绿 / 橙 / 红分级。
+### App 空闲时 CPU 占用大幅降低
+
+面板关着的时候，CCSwitcher 一直占着一个 CPU 核的 3%–8%；有人实测开着 18 小时后涨到了 97%。原因是关掉的面板里的内容并没有销毁，屏幕上明明什么都看不见，每次刷新、每个转圈图标和闪烁的小圆点，它还是在不停地重新绘制。现在面板的内容只在面板打开时才会创建，面板关着就几乎不占 CPU。在我们的测试机上，面板关着时 60 秒内的平均 CPU 占用从约 3.0% 降到了约 0.1%。
+
+同样为了省资源的其他小改动：
+
+- 菜单栏条改为每分钟更新一次，原来是每 3 秒一次。
+- 不再每次刷新都执行 `claude --version`，只有 `claude` 文件发生变化时才会执行。`claude auth status` 仍然每次刷新都会执行，所以当前登录的是哪个账号不会是过期的。
+- 刷新时读取钥匙串和文件，不会再卡住面板。
+- 小组件只在显示的内容变化时才会重新加载。
+- 电脑睡眠时刷新定时器会暂停，唤醒后如果有刷新已经到期，会马上刷新。
+
+你可能会注意到的变化：重新打开面板时，滚动位置和还没改完的名称编辑会被重置。选中的标签页和面板大小会保留。
 
 ### 致谢
 
-- **[@kyoubelyu](https://github.com/kyoubelyu)** —— 菜单栏图标开关与额度条颜色自定义（[#20](https://github.com/XueshiQiao/CCSwitcher/pull/20)）。
+- **[@ANGELBERRIOS23](https://github.com/ANGELBERRIOS23)** —— 上面这些降低空闲 CPU 占用的改动（[#47](https://github.com/XueshiQiao/CCSwitcher/pull/47)）。
+- **[@FXeio](https://github.com/FXeio)** —— 连续多个小时实测关着的面板占用的 CPU，并查到原因是面板的内容一直没有销毁（[#56](https://github.com/XueshiQiao/CCSwitcher/pull/56)）。
 
-### 包含 v1.11.0 的更新
+#### 包含 v2.1.2 的更新
 
-上一个版本发布至今不到一小时，你可能是直接跳过它更新过来的。
+### 用量数据不再因为「UNIQUE constraint failed」而失败
 
-#### 达到限额前自动切换（可选，默认关闭）
+有人切换账号之后，面板底部会出现 SQLite 错误（`19 UNIQUE constraint failed`），删掉 `usage.sqlite` 也没用。原因是 app 会把旧版的用量缓存（`session-parse-cache-v2.json`）导入一次：缓存里同一条消息出现了两次，或者同一个文件用两个路径各记了一次，导入就会中断，而且之后每次打开数据库都会再中断一次。现在遇到重复的消息，会保留 output 更大的那一条；遇到已经导入过的文件，会直接跳过，所以导入可以正常完成。感谢 **[@pbakkerasfaudits](https://github.com/pbakkerasfaudits)** 报告这个问题（[#55](https://github.com/XueshiQiao/CCSwitcher/issues/55)）。
 
-在**设置 → General → Auto-switch** 中开启后，当前账户用量达到你设定的阈值（默认 90%）时，CCSwitcher 会自动切换到剩余额度最多的账户。默认关闭，不开启则一切照旧。
+#### 包含 v2.1.1 的更新
 
-它会先核实再动手：没有近期用量数据的账户绝不会被选中，额度窗口已经重置的旧数据一律作废，选定的账户在切换前还会重新查一次。你自己手动切换或登录后，五分钟内它不会推翻你的选择。
+### 缺陷修复与细节改进
 
-#### 用量轮询不再被限流打垮
+- **删除账号前会先确认。** 取消和删除两个按钮直接出现在那一行里，经典界面和 2.0 样式都一样。
+- **套餐名称改为从账号资料里读取**，换了套餐之后不会再显示旧的。
+- **「账号已存在，凭证已刷新」现在显示成绿色的成功提示**，几秒后会自己消失。以前它看起来像报错，而且会一直留着。
+- **较长的报错信息在底部最多显示三行**，完整内容放在鼠标悬停的提示里。
+- **还没有添加账号时，用量标签页会告诉你下一步怎么做**，不再只写「用量数据不可用」。
+- **面板里的键盘快捷键：** ⌘1、⌘2、⌘3 切换到用量、费用、账号标签页，⌘R 刷新，⌘, 打开设置。
+- **改进了 VoiceOver 和「减弱动态效果」的支持**，浅色文字也更容易看清。
+- **点菜单栏图标的最上边缘，现在也能关掉面板**，和点中间一样。
+- **更谨慎地写入 `~/.claude.json`：** 保留它原来的私有权限；如果它是符号链接，会写到链接指向的文件里，不会把链接替换掉；Claude 命令行在我们写入的同时改了文件，也不会被我们覆盖。日志里不再出现邮箱地址。
 
-用量接口的请求频率限制很严，同时查询所有账户会频繁触发，导致界面上只剩 *API 请求频率受限* 而看不到数字。现在改为轮流查询，被限流的账户会等到服务器允许的时间再问，而且最后一次的有效数据会保留在界面上，不会直接消失。
+### 安装包更小
 
-正因为是轮流查询，卡片上的数字可能是几分钟前的，所以数据不再新鲜时会标注 **「X 分钟前更新」**。
+应用体积大约小了三分之一（签名后的下载包从约 10.8 MB 降到约 7.2 MB）。去掉了调试符号、两张没用到的图片，以及 Sparkle 里两个只有沙盒应用才会用到的辅助服务。更新的方式不变。
 
-备用账户现在也会自动续期自己的登录状态，不会在两次切换之间一直卡在*令牌已过期*。
+### 致谢
 
-#### 账户切换不再莫名其妙失败
+- **[@ANGELBERRIOS23](https://github.com/ANGELBERRIOS23)** —— 删除账号前的确认、无障碍和键盘快捷键、更安全的 `~/.claude.json` 写入、更小的安装包、单元测试，以及菜单栏图标边缘点击的修复（[#48](https://github.com/XueshiQiao/CCSwitcher/pull/48)、[#51](https://github.com/XueshiQiao/CCSwitcher/pull/51)、[#52](https://github.com/XueshiQiao/CCSwitcher/pull/52)、[#53](https://github.com/XueshiQiao/CCSwitcher/pull/53)、[#54](https://github.com/XueshiQiao/CCSwitcher/pull/54)）。
 
-从 Claude Code 2.1.x 开始，切换有时会失败并提示*「预期 you@example.com，但得到 unknown」*，删除账户重加或重新登录都无济于事。其实什么问题都没有：当 Claude Code 使用的不是你保存的 claude.ai 登录，而是 `ANTHROPIC_AUTH_TOKEN`、`apiKeyHelper`、令牌文件或第三方服务商时，`claude auth status` 就不会返回账户身份。CCSwitcher 现在能识别这种情况，改用自己的记录来核实切换是否成功，并告诉你是哪个凭据来源抢占了优先级。
+#### 包含 v2.1.0 的更新
 
-#### 保存的登录信息不再容易丢失
+#### 经典界面回来了
 
-所有账户的登录信息存放在钥匙串的同一条记录里。以前只要有一次**读取**失败——比如钥匙串弹窗被拒绝、屏幕处于锁定状态——就会被当成「里面什么都没有」，紧接着的一次保存就用仅剩一个账户的内容覆盖整条记录，其他账户的登录信息永久丢失。现在读不到就拒绝写入，最坏情况从「所有账户重新登录一遍」变成「过一会儿自动重试」。
+菜单栏面板默认恢复成 1.x 的样子。2.0 新增的功能都还在，包括单个模型的每周限额、用量标签页上的切换按钮，以及登录时的「复制登录链接」和「取消」。
 
-登录信息续期成功但保存失败时，现在会如实告知，不再默认当作成功；即使 Anthropic 修改返回格式，登录令牌也不会再被写进日志文件。
+更喜欢 2.0 的样子？可以在**设置 → 通用 → 外观 → 面板样式**里选择：
+
+- **经典** —— 1.x 的界面（默认）
+- **暖色** —— 2.0 的设计
+- **半透明** —— 2.0 的版面，背景用系统材质，能透出桌面
+- **Claude** —— 扁平、中性，卡片样式简单，颜色更安静
+
+#### 数字按你的语言显示
+
+费用、token 数、百分比和日期现在会按你的语言和地区来写（比如德语写成 `12,35 $`）。「每日历史」把货币单位写在标题里，每一行只显示数字。
+
+#### 翻译
+
+之前在所有语言里都还是英文的文字，现在都翻译了；德语、法语、日语、中文和西班牙语的翻译都已补全。
 
 #### 缺陷修复
 
-- 账户名或组织名中含有 emoji、中文时，App 可能直接闪退。
-- 打码改为直接作用于真实的邮箱字段，中文等特殊格式的地址也能隐藏；而只是长得像邮箱的组织名不会再被错误改写。
-- 登录一个已添加过的账户，现在会立即标记为当前账户，不再最长十分钟仍显示旧账户。
-- 两次账户切换、或切换与登录同时进行时，不会再互相干扰导致凭据只换了一半。
-- 错误提示区分「需要重新登录」和「临时问题，会自动重试」。
-- 没有有效订阅的账户会明确提示，不再显示笼统的失败信息。
-- 7 处始终显示英文的界面文字，现已补齐五种语言的翻译。
+- 再点一次菜单栏图标，现在可以关掉面板。
+- 英文界面里的「1 sessions」改成了「1 session」。
 
 #### 致谢
 
-- **[@AlexDesign420](https://github.com/AlexDesign420)** —— 将切换失败问题（[#18](https://github.com/XueshiQiao/CCSwitcher/issues/18)）一路追查到 Claude Code CLI 本身的根因并修复（[#23](https://github.com/XueshiQiao/CCSwitcher/pull/23)）。
-- **[@appalexhu](https://github.com/appalexhu)** —— 抗限流的用量轮询（[#22](https://github.com/XueshiQiao/CCSwitcher/pull/22)）与主动自动切换功能（[#21](https://github.com/XueshiQiao/CCSwitcher/pull/21)）。
+- **[@ANGELBERRIOS23](https://github.com/ANGELBERRIOS23)** —— 面板样式、按地区显示数字、翻译，以及再点一次关闭面板的修复（[#43](https://github.com/XueshiQiao/CCSwitcher/pull/43)、[#44](https://github.com/XueshiQiao/CCSwitcher/pull/44)、[#45](https://github.com/XueshiQiao/CCSwitcher/pull/45)、[#49](https://github.com/XueshiQiao/CCSwitcher/pull/49)）。
+- **[@binjto-boop](https://github.com/binjto-boop)** —— 提出把经典界面加回来（[#50](https://github.com/XueshiQiao/CCSwitcher/issues/50)）。
 
 ---
 
-**Full Changelog**: https://github.com/XueshiQiao/CCSwitcher/compare/v1.11.0...v1.12.0
+**Full Changelog**: https://github.com/XueshiQiao/CCSwitcher/compare/v2.1.3...v2.1.4

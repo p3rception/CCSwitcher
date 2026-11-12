@@ -20,6 +20,16 @@ final class ClaudeService: @unchecked Sendable {
     private var _claudePath: String
     /// Monotonic counter to detect out-of-order setPath completions.
     private var _setPathGeneration: UInt64 = 0
+    private var _activeLoginProcess: Process?
+    private var _loginCancelled = false
+    /// Held while the launch-time path lookup runs; CLI calls wait for it.
+    /// Falling through to the login-shell lookup can take up to 3 s, and
+    /// `shared` is first touched on the main thread at launch, so that
+    /// lookup runs in the background instead of in the initializer.
+    private let initialLookup = DispatchGroup()
+    /// The binary `isClaudeAvailable()` last saw run. Cleared by any failed
+    /// CLI call, so a broken install is checked again on the next refresh.
+    private var _verifiedBinary: ClaudeBinaryStamp?
 
     /// Currently active path. Thread-safe.
     var claudePath: String {
@@ -32,13 +42,30 @@ final class ClaudeService: @unchecked Sendable {
         if !preference.isEmpty, FileManager.default.isExecutableFile(atPath: preference) {
             self._claudePath = preference
             log.info("Claude binary path: \(preference) (user preference)")
-        } else {
+            return
+        }
+        if !preference.isEmpty {
+            log.warning("Saved preference \(preference) is no longer valid; falling back to auto")
+        }
+        if let curated = Self.curatedPath() {
+            self._claudePath = curated
+            log.info("Claude binary path: \(curated) (curated)")
+            return
+        }
+
+        // Placeholder until the lookup finishes. Both CLI runners wait for it,
+        // so no CLI call runs with this.
+        self._claudePath = "claude"
+        initialLookup.enter()
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
             let auto = Self.autoSelectedPath()
-            self._claudePath = auto.path
-            log.info("Claude binary path: \(auto.path) (\(auto.source))")
-            if !preference.isEmpty {
-                log.warning("Saved preference \(preference) is no longer valid; falling back to auto")
-            }
+            lock.lock()
+            // A path picked in Settings in the meantime wins.
+            let apply = _setPathGeneration == 0
+            if apply { _claudePath = auto.path }
+            lock.unlock()
+            if apply { log.info("Claude binary path: \(auto.path) (\(auto.source))") }
+            initialLookup.leave()
         }
     }
 
@@ -75,8 +102,8 @@ final class ClaudeService: @unchecked Sendable {
 
     /// Today's 3-tier fallback: curated → shell PATH → bare "claude".
     static func autoSelectedPath() -> (path: String, source: String) {
-        for candidate in curatedPathCandidates() where FileManager.default.fileExists(atPath: candidate) {
-            return (candidate, "curated")
+        if let curated = curatedPath() {
+            return (curated, "curated")
         }
         if let shellPath = shellPathLookup() {
             return (shellPath, "shell PATH")
@@ -109,6 +136,10 @@ final class ClaudeService: @unchecked Sendable {
         }
 
         return result
+    }
+
+    private static func curatedPath() -> String? {
+        curatedPathCandidates().first { FileManager.default.fileExists(atPath: $0) }
     }
 
     private static func curatedPathCandidates() -> [String] {
@@ -207,15 +238,39 @@ final class ClaudeService: @unchecked Sendable {
         return status
     }
 
+    /// Every refresh asks this first. Spawning `claude --version` each time
+    /// costs a full CLI start-up, so once it has succeeded the answer is
+    /// reused for as long as the path still resolves to that same file.
     func isClaudeAvailable() async -> Bool {
+        let path = claudePath
+        let stamp = ClaudeBinaryStamp(path: path)
+        if let stamp, stamp == verifiedBinary {
+            return true
+        }
         do {
             let version = try await runClaude(args: ["--version"])
             log.info("[isClaudeAvailable] YES, version: \(version.trimmingCharacters(in: .whitespacesAndNewlines))")
+            if let stamp, claudePath == path {
+                setVerifiedBinary(stamp)
+            }
             return true
         } catch {
             log.error("[isClaudeAvailable] NO, error: \(error.localizedDescription)")
             return false
         }
+    }
+
+    private var verifiedBinary: ClaudeBinaryStamp? {
+        lock.lock(); defer { lock.unlock() }
+        return _verifiedBinary
+    }
+
+    private func setVerifiedBinary(_ stamp: ClaudeBinaryStamp?) {
+        lock.lock(); _verifiedBinary = stamp; lock.unlock()
+    }
+
+    private func forgetVerifiedBinary() {
+        setVerifiedBinary(nil)
     }
 
     // MARK: - Usage API
@@ -462,17 +517,17 @@ final class ClaudeService: @unchecked Sendable {
 
         // 1. Back up current account (token + oauthAccount)
         //
+        // Kept in hand past the backup write as well. Step 3 overwrites the
+        // live credentials before Step 4 can judge them, so these two values
+        // are the only remaining copy of what the CLI was authenticated with
+        // if the switch is rejected.
+        //
         // Gated on the anchor, not on the `oauthAccount` email: that email is
         // exactly what goes wrong when a Claude Code session rewrites the
         // identity block, and checking the source against it made the guard
         // agree with the corruption instead of catching it, backing the
         // previous account's token up as this one's, which no later switch
         // undoes.
-        //
-        // The live values are read whether or not the backup is taken: Step 3
-        // overwrites them before Step 4 can judge them, so they are the only
-        // remaining copy of what the CLI was authenticated with if the switch
-        // is rejected.
         log.info("[switchAccount] Step 1: Backing up current account...")
         let previousToken = keychain.readClaudeToken()
         let previousOAuthAccount = keychain.readOAuthAccount()
@@ -604,14 +659,61 @@ final class ClaudeService: @unchecked Sendable {
     }
 
     /// Run `claude auth login` which opens browser for OAuth.
-    func login() async throws {
+    /// Streams output to extract the authorization URL as soon as the CLI prints it,
+    /// so the user can copy it into another browser if needed (#33).
+    func login(onAuthURL: (@Sendable (URL) -> Void)? = nil) async throws {
         log.info("[login] Starting `claude auth login`... (will open browser)")
-        _ = try await runClaude(args: ["auth", "login"])
+        _ = try await runClaudeLogin(onAuthURL: onAuthURL)
         log.info("[login] `claude auth login` process exited")
 
         // Give keychain a moment to sync after CLI writes
         try await Task.sleep(for: .seconds(1))
+        // A Cancel during the delay must still stop the caller from capturing.
+        if lock.withLock({ _loginCancelled }) {
+            log.info("[login] Cancelled during the post-login delay")
+            throw CancellationError()
+        }
         log.info("[login] Post-login delay complete, ready for token capture")
+    }
+
+    /// Start a new login attempt. Called synchronously when the UI enters the
+    /// logging-in state, so a Cancel pressed before the subprocess launches
+    /// is not cleared by the attempt it was meant to stop.
+    func beginLogin() {
+        lock.lock()
+        _loginCancelled = false
+        lock.unlock()
+    }
+
+    /// Cancel an in-progress `claude auth login` subprocess.
+    func cancelLogin() {
+        lock.lock()
+        _loginCancelled = true
+        let process = _activeLoginProcess
+        lock.unlock()
+        if let process, process.isRunning {
+            log.info("[login] Terminating active `claude auth login` process")
+            process.terminate()
+        }
+    }
+
+    /// Extract the OAuth authorization URL from `claude auth login` output.
+    static func extractAuthURL(from text: String) -> URL? {
+        let pattern = #"https://[^\s"<>]+"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in regex.matches(in: text, range: nsRange) {
+            guard let range = Range(match.range, in: text) else { continue }
+            let raw = String(text[range]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;)"))
+            guard let url = URL(string: raw),
+                  let host = url.host?.lowercased(),
+                  (host.contains("claude.ai") || host.contains("anthropic.com")),
+                  url.path.contains("oauth") else {
+                continue
+            }
+            return url
+        }
+        return nil
     }
 
     /// Run `claude auth logout`
@@ -710,7 +812,7 @@ final class ClaudeService: @unchecked Sendable {
     }
 
     /// True if the whole string is ASCII digits separated by dots (e.g. "1.0.42", "2.1.139").
-    private static func isPureSemver(_ s: String) -> Bool {
+    static func isPureSemver(_ s: String) -> Bool {
         guard !s.isEmpty, s.count <= 32 else { return false }
         let parts = s.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count >= 2 else { return false }
@@ -724,7 +826,7 @@ final class ClaudeService: @unchecked Sendable {
     }
 
     /// Extract the first dotted-ASCII-numeric token from a string (e.g. "1.0.42" out of "1.0.42 (Claude Code)").
-    private static func extractSemver(from text: String) -> String? {
+    static func extractSemver(from text: String) -> String? {
         let allowed: (Character) -> Bool = { $0.isASCII && ($0.isNumber || $0 == ".") }
         for token in text.split(whereSeparator: { !allowed($0) }) {
             let s = String(token)
@@ -736,11 +838,170 @@ final class ClaudeService: @unchecked Sendable {
 
     // MARK: - CLI Runner
 
-    private func runClaude(args: [String]) async throws -> String {
-        let claudePath = self.claudePath
-        log.debug("[runClaude] Running: \(claudePath) \(args.joined(separator: " "))")
+    private func runClaudeLogin(onAuthURL: (@Sendable (URL) -> Void)?) async throws -> String {
         return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async { [claudePath] in
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                // Returns at once unless the launch-time path lookup is still running.
+                self?.initialLookup.wait()
+                let claudePath = self?.claudePath ?? "claude"
+                log.debug("[runClaudeLogin] Running: \(claudePath) auth login")
+                let process = Process()
+                let pipe = Pipe()
+
+                process.executableURL = URL(fileURLWithPath: claudePath)
+                process.arguments = ["auth", "login"]
+                process.standardOutput = pipe
+                process.standardError = pipe
+
+                // Intercept `process.env.BROWSER` so we capture the automatic
+                // `redirect_uri=http://localhost:<port>/callback` URL instead of
+                // the manual-code URL printed to stdout, then forward to `/usr/bin/open`.
+                let tempDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ccswitcher-login-\(UUID().uuidString)", isDirectory: true)
+                let urlFile = tempDir.appendingPathComponent("auth-url.txt")
+                let browserScript = tempDir.appendingPathComponent("browser.sh")
+                var interceptInstalled = false
+                do {
+                    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                    let script = "#!/bin/sh\nprintf '%s' \"$1\" > \"$CCSWITCHER_AUTH_URL_FILE\"\n/usr/bin/open \"$1\"\n"
+                    try script.write(to: browserScript, atomically: true, encoding: .utf8)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: browserScript.path)
+                    interceptInstalled = true
+                } catch {
+                    log.warning("[runClaudeLogin] Could not create BROWSER interceptor: \(error.localizedDescription)")
+                }
+                defer {
+                    try? FileManager.default.removeItem(at: tempDir)
+                }
+
+                var env = ProcessInfo.processInfo.environment
+                let homeDir = NSHomeDirectory()
+                var extraPaths = [
+                    "/opt/homebrew/bin",
+                    "/usr/local/bin",
+                    "\(homeDir)/.local/bin",
+                    "\(homeDir)/.npm-global/bin"
+                ]
+                if claudePath.contains("/") {
+                    let resolved = URL(fileURLWithPath: claudePath).resolvingSymlinksInPath().path
+                    let resolvedBinDir = URL(fileURLWithPath: resolved).deletingLastPathComponent().path
+                    extraPaths.insert(resolvedBinDir, at: 0)
+                }
+                let existingPath = env["PATH"] ?? "/usr/bin:/bin"
+                env["PATH"] = (extraPaths + [existingPath]).joined(separator: ":")
+                env["HOME"] = homeDir
+                if interceptInstalled {
+                    env["BROWSER"] = browserScript.path
+                    env["CCSWITCHER_AUTH_URL_FILE"] = urlFile.path
+                }
+                process.environment = env
+
+                // A Cancel that arrived before the process existed must win;
+                // the flag is cleared only by beginLogin(), never here.
+                self?.lock.lock()
+                let cancelledEarly = self?._loginCancelled ?? false
+                if !cancelledEarly { self?._activeLoginProcess = process }
+                self?.lock.unlock()
+                if cancelledEarly {
+                    log.info("[runClaudeLogin] Cancelled before `claude auth login` started")
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+
+                final class OnceBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var fired = false
+                    func tryFire() -> Bool {
+                        lock.lock()
+                        defer { lock.unlock() }
+                        guard !fired else { return false }
+                        fired = true
+                        return true
+                    }
+                }
+                let onceBox = OnceBox()
+                let emitOnce: @Sendable (URL) -> Void = { url in
+                    if onceBox.tryFire() {
+                        log.info("[runClaudeLogin] Captured OAuth URL for browser login")
+                        onAuthURL?(url)
+                    }
+                }
+
+                // Poll `urlFile` on a lightweight timer because `claude auth login`
+                // writes to stdout *before* invoking `$BROWSER`, and then blocks
+                // waiting for the HTTP callback without further stdout writes.
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+                timer.schedule(deadline: .now() + .milliseconds(40), repeating: .milliseconds(50))
+                timer.setEventHandler {
+                    if let raw = try? String(contentsOf: urlFile, encoding: .utf8)
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                       !raw.isEmpty,
+                       let url = URL(string: raw) {
+                        emitOnce(url)
+                        timer.cancel()
+                    }
+                }
+                timer.resume()
+
+                defer {
+                    timer.cancel()
+                    self?.lock.lock()
+                    if self?._activeLoginProcess === process {
+                        self?._activeLoginProcess = nil
+                    }
+                    self?.lock.unlock()
+                }
+
+                do {
+                    try process.run()
+                    let handle = pipe.fileHandleForReading
+                    var accumulated = Data()
+
+                    while true {
+                        let chunk = handle.availableData
+                        if chunk.isEmpty { break }
+                        accumulated.append(chunk)
+                        if !interceptInstalled,
+                           let text = String(data: accumulated, encoding: .utf8),
+                           let url = Self.extractAuthURL(from: text) {
+                            emitOnce(url)
+                        }
+                    }
+                    process.waitUntilExit()
+
+                    let wasCancelled: Bool = {
+                        guard let self else { return false }
+                        self.lock.lock()
+                        defer { self.lock.unlock() }
+                        return self._loginCancelled
+                    }()
+
+                    if wasCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+
+                    let output = String(data: accumulated, encoding: .utf8) ?? ""
+                    if process.terminationStatus == 0 {
+                        continuation.resume(returning: output)
+                    } else {
+                        continuation.resume(throwing: ClaudeServiceError.cliError("exit \(process.terminationStatus)"))
+                    }
+                } catch {
+                    log.error("[runClaudeLogin] Process launch failed: \(error.localizedDescription)")
+                    continuation.resume(throwing: ClaudeServiceError.processLaunchFailed(error))
+                }
+            }
+        }
+    }
+
+    private func runClaude(args: [String]) async throws -> String {
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                // Returns at once unless the launch-time path lookup is still running.
+                initialLookup.wait()
+                let claudePath = self.claudePath
+                log.debug("[runClaude] Running: \(claudePath) \(args.joined(separator: " "))")
                 let process = Process()
                 let pipe = Pipe()
 
@@ -774,10 +1035,10 @@ final class ClaudeService: @unchecked Sendable {
 
                 do {
                     try process.run()
-                    // Drain before waiting: a child that fills the pipe buffer
-                    // blocks on write and never exits.
+                    // Drain pipe before waitUntilExit() to prevent >64KB pipe buffer deadlock.
                     let data = pipe.fileHandleForReading.readDataToEndOfFile()
                     process.waitUntilExit()
+
                     let output = String(data: data, encoding: .utf8) ?? ""
 
                     if process.terminationStatus == 0 {
@@ -785,14 +1046,40 @@ final class ClaudeService: @unchecked Sendable {
                         continuation.resume(returning: output)
                     } else {
                         log.error("[runClaude] Failed (exit \(process.terminationStatus))")
+                        forgetVerifiedBinary()
                         continuation.resume(throwing: ClaudeServiceError.cliError("exit \(process.terminationStatus)"))
                     }
                 } catch {
                     log.error("[runClaude] Process launch failed: \(error.localizedDescription)")
+                    forgetVerifiedBinary()
                     continuation.resume(throwing: ClaudeServiceError.processLaunchFailed(error))
                 }
             }
         }
+    }
+}
+
+/// The file a claude path resolves to, as of when it was checked. A changed
+/// stamp means an update, a reinstall or another install, which has to be
+/// run again before it counts as available.
+private struct ClaudeBinaryStamp: Equatable {
+    let path: String
+    let resolvedPath: String
+    let fileNumber: UInt64?
+    let size: UInt64?
+    let modified: Date?
+
+    /// Nil for the bare "claude" fallback, which only the PATH lookup inside
+    /// the subprocess resolves, so it is checked every time as before.
+    init?(path: String) {
+        guard path.hasPrefix("/") else { return nil }
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved) else { return nil }
+        self.path = path
+        self.resolvedPath = resolved
+        self.fileNumber = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        self.size = (attrs[.size] as? NSNumber)?.uint64Value
+        self.modified = attrs[.modificationDate] as? Date
     }
 }
 
@@ -812,23 +1099,23 @@ enum ClaudeServiceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidOutput:
-            return "Invalid output from Claude CLI"
+            return String(localized: "Invalid output from Claude CLI", bundle: L10n.bundle)
         case .cliError(let msg):
-            return "Claude CLI error: \(msg)"
+            return String(localized: "Claude CLI error: \(msg)", bundle: L10n.bundle)
         case .processLaunchFailed(let error):
-            return "Failed to launch Claude: \(error.localizedDescription)"
+            return String(localized: "Failed to launch Claude: \(error.localizedDescription)", bundle: L10n.bundle)
         case .noTokenForAccount:
-            return "No stored backup for target account"
+            return String(localized: "No stored backup for target account", bundle: L10n.bundle)
         case .keychainWriteFailed:
-            return "Failed to write token to keychain"
+            return String(localized: "Failed to write token to keychain", bundle: L10n.bundle)
         case .oauthAccountWriteFailed:
-            return "Failed to write oauthAccount to ~/.claude.json"
+            return String(localized: "Failed to write oauthAccount to ~/.claude.json", bundle: L10n.bundle)
         case .switchVerificationFailed:
-            return "Account switch verification failed"
+            return String(localized: "Account switch verification failed", bundle: L10n.bundle)
         case .switchWrongAccount(let expected, let actual):
-            return "Switch failed: expected \(expected) but got \(actual). Try removing and re-adding the account."
+            return String(localized: "Switch failed: expected \(expected) but got \(actual). Try removing and re-adding the account.", bundle: L10n.bundle)
         case .backupCredentialsUnusable(let email):
-            return "The stored credentials for \(email) are empty. Use re-authenticate to sign in again."
+            return String(localized: "The stored credentials for \(email) are empty. Use re-authenticate to sign in again.", bundle: L10n.bundle)
         }
     }
 }

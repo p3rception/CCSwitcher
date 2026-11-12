@@ -17,6 +17,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // App starts as agent/accessory due to LSUIElement
+        Analytics.trackLaunch()
         UNUserNotificationCenter.current().delegate = self
     }
 
@@ -24,42 +25,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     /// banners from the active app unless asked to show them.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         [.banner]
-    }
-
-    /// Longest quit waits for the cache save before exiting without it.
-    private static let terminateTimeout: Duration = .seconds(15)
-
-    /// True from returning `.terminateLater` until its one reply is sent.
-    /// Main-actor state, so the flush and the timeout cannot both reply.
-    private var terminateReplyPending = false
-
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Session parse cache saves are throttled, so write whatever is
-        // still pending before exiting. The save runs on the cache actor,
-        // off the main thread. Termination resumes once it finishes, or
-        // after `terminateTimeout` if it hasn't, so a stuck save cannot
-        // hold quit open. Cutting it short only costs the cache, which is
-        // rebuilt from the transcripts at next launch.
-        if terminateReplyPending { return .terminateLater }
-        terminateReplyPending = true
-
-        let timeout = Task {
-            try? await Task.sleep(for: Self.terminateTimeout)
-            guard !Task.isCancelled, self.terminateReplyPending else { return }
-            self.terminateReplyPending = false
-            log.warning("Quit: cache save still running after 15 s; quitting without waiting for it")
-            // FileLog writes asynchronously; give the line a moment to land.
-            try? await Task.sleep(for: .milliseconds(250))
-            sender.reply(toApplicationShouldTerminate: true)
-        }
-        Task {
-            await SessionParseCacheV2.shared.flush()
-            timeout.cancel()
-            guard self.terminateReplyPending else { return }
-            self.terminateReplyPending = false
-            sender.reply(toApplicationShouldTerminate: true)
-        }
-        return .terminateLater
     }
 }
 
@@ -90,6 +55,7 @@ struct CCSwitcherApp: App {
                     statusItemController.install(
                         appState: appState,
                         config: menuBarConfig,
+                        updateChecker: updateChecker,
                         locale: currentLocale
                     )
                     // Kick off background usage tracking immediately upon app start
@@ -115,6 +81,6 @@ struct CCSwitcherApp: App {
     }
 
     private var currentLocale: Locale {
-        appLanguage == "auto" ? .autoupdatingCurrent : Locale(identifier: appLanguage)
+        L10n.locale(for: appLanguage)
     }
 }

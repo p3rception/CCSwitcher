@@ -89,16 +89,27 @@ final class CredentialAnchorStore {
     /// - Parameters:
     ///   - accessToken: the access token currently in the keychain, if any.
     ///   - claimedAccountId: the account `~/.claude.json` says is signed in.
-    func resolveOwner(accessToken: String?, claimedAccountId: UUID?) -> LiveCredentialOwner {
+    func resolveOwner(
+        accessToken: String?,
+        claimedAccountId: UUID?,
+        matchingBackupOwner: ((String) -> UUID?)? = nil
+    ) -> LiveCredentialOwner {
         guard let accessToken else { return .unknown }
         let fingerprint = Self.fingerprint(of: accessToken)
 
         guard var stored = load() else {
             // Nothing anchored yet (first run, or the account was re-added):
-            // the identity block is all there is to go on.
-            guard let claimedAccountId else { return .unknown }
-            save(Anchor(accountId: claimedAccountId, fingerprint: fingerprint, isDesynced: false))
-            return .owned(claimedAccountId)
+            // First check if any existing backup already holds this exact token;
+            // only fall back to the identity block when no backup matches.
+            let ownerId = matchingBackupOwner?(accessToken) ?? claimedAccountId
+            guard let ownerId else { return .unknown }
+            let desynced = (claimedAccountId != nil && claimedAccountId != ownerId)
+            save(Anchor(accountId: ownerId, fingerprint: fingerprint, isDesynced: desynced))
+            if desynced {
+                log.warning("[anchor] Initial seed matched backup \(ownerId) while identity block claimed \(String(describing: claimedAccountId))")
+                return .desynced(claimed: claimedAccountId, credential: ownerId)
+            }
+            return .owned(ownerId)
         }
 
         if stored.fingerprint == fingerprint {

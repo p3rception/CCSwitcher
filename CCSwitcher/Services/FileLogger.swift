@@ -15,7 +15,14 @@ struct FileLog: Sendable {
     func info(_ message: String) { FileLog.shared.write("INFO", category, message) }
     func warning(_ message: String) { FileLog.shared.write("WARN", category, message) }
     func error(_ message: String) { FileLog.shared.write("ERROR", category, message) }
-    func debug(_ message: String) { FileLog.shared.write("DEBUG", category, message) }
+    /// Debug builds only. These are per-subprocess and per-keychain-read
+    /// lines, about a third of the log; in Release the message is not even
+    /// built.
+    func debug(_ message: @autoclosure () -> String) {
+        #if DEBUG
+        FileLog.shared.write("DEBUG", category, message())
+        #endif
+    }
 }
 
 private final class FileLogWriter: @unchecked Sendable {
@@ -73,7 +80,9 @@ private final class FileLogWriter: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             let ts = self.dateFormatter.string(from: Date())
-            let line = "[\(ts)] [\(level)] [\(category)] \(message)\n"
+            // The log outlives the session and gets attached to bug reports,
+            // so account emails are masked here, once, for every call site.
+            let line = "[\(ts)] [\(level)] [\(category)] \(message.obfuscatedEmail())\n"
             guard let data = line.data(using: .utf8) else { return }
             if let fh = self.fileHandle {
                 fh.write(data)

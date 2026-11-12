@@ -4,6 +4,7 @@
   <a href="README.ja.md"><img src="https://img.shields.io/badge/日本語%20✓-blue" alt="日本語"></a>
   <a href="README.de.md"><img src="https://img.shields.io/badge/Deutsch-gray" alt="Deutsch"></a>
   <a href="README.fr.md"><img src="https://img.shields.io/badge/Français-gray" alt="Français"></a>
+  <a href="README.es.md"><img src="https://img.shields.io/badge/Español-gray" alt="Español"></a>
 </p>
 
 # CCSwitcher
@@ -18,7 +19,7 @@ CCSwitcherは、開発者が複数のClaude Codeアカウントを**マルチア
 - **デスクトップウィジェット**: macOSネイティブのデスクトップウィジェットで、小・中・大の3サイズに対応。アカウントの使用状況、コスト、アクティビティ統計を表示します。一目で使用状況を把握できるサークルリングバリアントも含まれています。
 - **アプリ内自動更新**: [Sparkle 2.x](https://sparkle-project.org/) によって駆動。新しいバージョンはサイレントかつ原子的にインストール——DMGのドラッグもFinderダイアログも不要です。
 - **ダークモード**：ライトモードとダークモードに完全対応。システムの外観設定に合わせてカラーが自動的に切り替わります。
-- **多言語対応**：English、简体中文、日本語、Deutsch、Français の5言語に対応しています。
+- **多言語対応**：English、简体中文、日本語、Deutsch、Français、Español の6言語に対応しています。
 - **プライバシー重視のUI**: スクリーンショットや画面収録時に、メールアドレスやアカウント名を自動的に難読化して個人情報を保護します。
 - **ゼロインタラクショントークン更新**: ClaudeのOAuthトークンの期限切れを検知し、バックグラウンドで公式CLIに更新処理を委譲してインテリジェントに処理します。
 - **シームレスなログインフロー**: ターミナルを一切開くことなく新しいアカウントを追加できます。アプリがバックグラウンドでCLIを起動し、ブラウザのOAuthループを自動処理します。
@@ -89,9 +90,9 @@ Claude の OAuth アクセストークンは短い有効期間（約 8 時間）
 
 コストの集計と当日のアクティビティ統計は、`~/.claude/projects/` 下の各セッションのJSONLファイルから計算されます。ヘビーユーザーのこのディレクトリは数千ファイル、合計数百MBになることもあります。当初、5分ごとにツリー全体を再パースしていたためアイドル時にCPUが張り付いていました（[#13](https://github.com/XueshiQiao/CCSwitcher/issues/13)）。
 
-- CCSwitcherは `~/Library/Application Support/CCSwitcher/session-parse-cache.json` にファイルmtimeをキーとする永続的なファイル単位のパースキャッシュを保持します。
-- 各リフレッシュ時、mtimeが変わっていないファイルは完全にスキップ——キャッシュにそれらの以前のパース集計値が保持されており、メモリ内で合計するだけです。
-- アクティブに変更されているファイル（通常はあなたの現在のClaude Codeセッションだけ）のみが再パースされます。定常状態のリフレッシュは約5秒のCPU飽和から100ms未満に下がります。
+- CCSwitcher は GRDB と SQLite を使用し、使用量明細とファイル別の活動統計を `~/Library/Application Support/CCSwitcher/usage.sqlite` に保存します。
+- 変更のないファイルはスキップします。変更されたレコードだけをトランザクションで更新し、履歴全体の JSON を書き直しません。
+- 既存の JSON 履歴は一度だけ取り込みます。Claude のログを削除しても、保存済みの履歴は削除しません。
 
 ### 5. Security-CLIキーチェーンリーダー
 
