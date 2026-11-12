@@ -24,6 +24,13 @@ struct ClassicAccountSwitcherView: View {
                     if appState.accounts.isEmpty {
                         emptyState
                     } else {
+                        let running = appState.runningClaudeSessionCount()
+                        if running > 0 {
+                            Label("\(running) Claude Code sessions running. They may keep the previous account until restarted.", systemImage: "info.circle")
+                                .font(.caption2)
+                                .foregroundStyle(.textSecondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         ForEach(appState.accounts) { account in
                             accountRow(account)
                         }
