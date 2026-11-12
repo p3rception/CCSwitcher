@@ -99,7 +99,6 @@ final class StatusItemController: NSObject {
         guard let statusItem else { return }
         let menu = NSMenu()
         menu.addItem(menuItem(String(localized: "Refresh", bundle: L10n.bundle), #selector(refreshFromMenu), key: "r"))
-        menu.addItem(menuItem(String(localized: "Check for Updates", bundle: L10n.bundle), #selector(checkForUpdatesFromMenu), key: ""))
         menu.addItem(menuItem(String(localized: "Settings", bundle: L10n.bundle), #selector(openSettingsFromMenu), key: ","))
         menu.addItem(.separator())
         menu.addItem(menuItem(String(localized: "Feedback", bundle: L10n.bundle), #selector(openFeedbackFromMenu), key: ""))
