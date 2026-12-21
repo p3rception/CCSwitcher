@@ -109,6 +109,7 @@
 "Could not capture credentials" = "認証情報を取得できませんでした";
 "No stored credentials for %@. Use re-authenticate to fix." = "%@ の保存済み認証情報がありません。再認証で修復してください。";
 "The stored credentials for %@ are empty. Use re-authenticate to sign in again." = "%@ の保存済み認証情報が空です。再認証して、もう一度サインインしてください。";
+"The sign-in for %@ has expired. Use re-authenticate to sign in again." = "%@ のサインインの有効期限が切れました。再認証して、もう一度サインインしてください。";
 "Logged in as %@, but expected %@. Credentials not updated." = "%1$@ としてログインしましたが、%2$@ が期待されていました。認証情報は更新されません。";
 "Logged in to organization %@, but expected %@. Credentials not updated." = "組織 %1$@ にログインしましたが、%2$@ が想定されていました。認証情報は更新されていません。";
 "Claude CLI is authenticating via %@ instead of a stored claude.ai login, so it reports no account. Unset ANTHROPIC_AUTH_TOKEN / CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_PROFILE and remove any apiKeyHelper, then try again." = "Claude CLI は保存された claude.ai ログインではなく %@ で認証しているため、アカウントを報告しません。ANTHROPIC_AUTH_TOKEN / CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_PROFILE を解除し、apiKeyHelper があれば削除してから、もう一度お試しください。";
@@ -123,7 +124,7 @@
 /* Promo */
 "%@ - %@ (Weekdays) & Weekends" = "%1$@ - %2$@（平日）& 週末";
 "Double limits: 2 PM - 8 AM ET & Weekends" = "ダブル制限：米国東部時間 午後 2 時〜午前 8 時 & 週末";
-"More apps at xueshi.dev" = "その他のアプリ: xueshi.dev";
+"More Apps" = "その他のアプリ";
 "© 2026 Xueshi Qiao" = "© 2026 Xueshi Qiao";
 
 /* Menu Bar */
@@ -226,3 +227,7 @@
 
 "Feedback" = "フィードバック";
 "More Apps by Author" = "作者のその他のアプリ";
+
+/* Account switch safety */
+"Could not save %@'s current sign-in, so the switch was stopped before changing anything. Try again." = "%@ の現在のサインインを保存できなかったため、何も変更せずに切り替えを中止しました。もう一度お試しください。";
+"Claude CLI did not respond in time." = "Claude CLI が時間内に応答しませんでした。";

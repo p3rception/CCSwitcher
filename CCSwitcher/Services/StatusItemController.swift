@@ -20,6 +20,16 @@ final class StatusItemController: NSObject {
     private var currentLocale: Locale = .autoupdatingCurrent
     private var stripRefreshCancellables = Set<AnyCancellable>()
     private var isStripRefreshScheduled = false
+    /// Passed into the strip on every rebuild. SwiftUI only re-evaluates a
+    /// child view whose inputs changed; `appState` and `config` are the same
+    /// object references on every rebuild, so without a fresh value here the
+    /// module views would keep showing the data from their first render.
+    private var stripTick = Date()
+    /// Keeps the reset countdowns and pace markers current between state
+    /// changes. Owned here rather than by the strip view: a timer publisher
+    /// stored in the view is recreated (and restarted) on every rebuild, and
+    /// the strip is rebuilt far more often than once a minute, so it never fired.
+    private var stripTickTimer: Timer?
     private var installed = false
 
     func install(appState: AppState, config: MenuBarConfig, updateChecker: UpdateChecker, locale: Locale) {
@@ -42,6 +52,7 @@ final class StatusItemController: NSObject {
         }
         self.stripController = stripController
         observeStripRefreshes(appState: appState, config: config)
+        startStripTickTimer()
 
         let stripView = stripController.view
         stripView.translatesAutoresizingMaskIntoConstraints = false
@@ -102,7 +113,6 @@ final class StatusItemController: NSObject {
         menu.addItem(menuItem(String(localized: "Settings", bundle: L10n.bundle), #selector(openSettingsFromMenu), key: ","))
         menu.addItem(.separator())
         menu.addItem(menuItem(String(localized: "Feedback", bundle: L10n.bundle), #selector(openFeedbackFromMenu), key: ""))
-        menu.addItem(menuItem(String(localized: "More Apps by Author", bundle: L10n.bundle), #selector(openAuthorWebsiteFromMenu), key: ""))
         menu.addItem(.separator())
         menu.addItem(menuItem(String(localized: "Quit CCSwitcher", bundle: L10n.bundle), #selector(quitFromMenu), key: "q"))
         statusItem.menu = menu
@@ -135,10 +145,6 @@ final class StatusItemController: NSObject {
         if let url = URL(string: "https://github.com/XueshiQiao/CCSwitcher/issues") { NSWorkspace.shared.open(url) }
     }
 
-    @objc private func openAuthorWebsiteFromMenu() {
-        if let url = URL(string: "https://xueshi.dev") { NSWorkspace.shared.open(url) }
-    }
-
     @objc private func quitFromMenu() {
         NSApplication.shared.terminate(nil)
     }
@@ -149,6 +155,7 @@ final class StatusItemController: NSObject {
             MenuBarStripView(
                 appState: appState,
                 config: config,
+                tick: stripTick,
                 onWidth: { [weak statusItem] width in
                     // Every assignment re-lays out the status item, even an
                     // unchanged one, and the strip is rebuilt on each change.
@@ -195,6 +202,19 @@ final class StatusItemController: NSObject {
             .store(in: &stripRefreshCancellables)
     }
 
+    private func startStripTickTimer() {
+        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.scheduleStripRefresh()
+            }
+        }
+        // The countdowns are minute-granular; the tolerance lets the system
+        // coalesce the wake-up.
+        timer.tolerance = 5
+        RunLoop.main.add(timer, forMode: .common)
+        stripTickTimer = timer
+    }
+
     private func scheduleStripRefresh() {
         guard !isStripRefreshScheduled else { return }
         isStripRefreshScheduled = true
@@ -204,6 +224,7 @@ final class StatusItemController: NSObject {
             guard let self else { return }
             isStripRefreshScheduled = false
             guard let appState, let config = menuBarConfig else { return }
+            stripTick = Date()
             stripController?.rootView = makeStripView(
                 appState: appState,
                 config: config,
