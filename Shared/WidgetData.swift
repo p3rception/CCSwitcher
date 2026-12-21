@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Data shared between the main app and widget via direct file in the widget's sandbox container.
 ///
@@ -37,11 +38,28 @@ struct WidgetData: Codable, Sendable {
     // Management on `group.<bundle-id>` style identifiers; the
     // `<TEAMID>.<bundle-id>` form is auto-authorized for Developer-ID-signed
     // apps without a provisioning profile and avoids the prompt entirely.
-    private static let appGroupID = "584KQTRF3B.me.xueshi.ccswitcher"
+    private static let groupTeamID = "584KQTRF3B"
+    private static let appGroupID = "\(groupTeamID).me.xueshi.ccswitcher"
     private static let fileName = "widget-data.json"
 
+    // The auto-authorization holds only for code signed by `groupTeamID`.
+    // Any other signature (ad-hoc local builds) gets an "access data from
+    // other apps" prompt on every launch, so those builds skip the widget.
+    private static let isSignedByGroupTeam: Bool = {
+        var code: SecCode?
+        var staticCode: SecStaticCode?
+        var info: CFDictionary?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
+              SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let info = info as? [String: Any]
+        else { return false }
+        return info[kSecCodeInfoTeamIdentifier as String] as? String == groupTeamID
+    }()
+
     private static var sharedContainerURL: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
+        guard isSignedByGroupTeam else { return nil }
+        return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
     }
 
     /// Load from the shared App Group container.
