@@ -125,7 +125,8 @@ struct MenuBarModuleView: View {
     // MARK: - Data accessors
 
     private var accountText: String {
-        guard let first = appState.activeAccount?.email.first else { return "-" }
+        guard let account = appState.activeAccount,
+              let first = account.customLabel?.first ?? account.email.first else { return "-" }
         return String(first).lowercased()
     }
 
